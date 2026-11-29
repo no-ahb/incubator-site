@@ -464,15 +464,10 @@
       "startISO": "2025-05-22",
       "endISO": "2025-05-31",
       "current": false,
-      "palette": "tobacco",
+      "palette": "sap",
       "hero": "warm-2",
       "privateView": "https://privateviews.artlogic.net/2/34975ef8f604f4fe335529",
-      "pressRelease": [
-        "Incubator is delighted to present Until Next Time, a solo exhibition of paintings by Losel Yauch.",
-        "In this latest body of work, Yauch deepens her enquiry into the psychological dimensions of place. In one painting, a deserted townscape unfolds beneath a dark, swelling sky; in another, a single street lamp casts a cone of light over a vacant corner, its stark illumination suggesting a presence just missed. Elsewhere, three cats sit before a darkened interior, their fixed gaze and silent formation conjuring a moment of private ritual. Each scene is rendered with a meticulous yet quiet intensity that transforms setting into subject.",
-        "Yauch’s compositions operate in this space between presence and absence. Through subtle erasures and restrained mark-making, her paintings evoke thresholds that are both literal and emotional, where narrative is suspended and meaning is deferred. Figures are absent, yet their traces linger: a scattering of petals, a glowing window, the soft bend of shadow. These are spaces that watch, absorb, and remember.",
-        "Until Next Time considers each place as an active witness, capable of holding memory, longing, and the weight of return. Yauch’s work suggests that spaces, like people, possess interiority. They bear the imprint of experience, accumulate residue, and quietly endure."
-      ],
+      "pressRelease": "<p>Incubator is delighted to present Until Next Time, a solo exhibition of paintings by Losel Yauch.</p><p>In this latest body of work, Yauch deepens her enquiry into the psychological dimensions of place. In one painting, a deserted townscape unfolds beneath a dark, swelling sky; in another, a single street lamp casts a cone of light over a vacant corner, its stark illumination suggesting a presence just missed. Elsewhere, three cats sit before a darkened interior, their fixed gaze and silent formation conjuring a moment of private ritual. Each scene is rendered with a meticulous yet quiet intensity that transforms setting into subject.</p><p>Yauch’s compositions operate in this space between presence and absence. Through subtle erasures and restrained mark-making, her paintings evoke thresholds that are both literal and emotional, where narrative is suspended and meaning is deferred. Figures are absent, yet their traces linger: a scattering of petals, a glowing window, the soft bend of shadow. These are spaces that watch, absorb, and remember.</p><p>Until Next Time considers each place as an active witness, capable of holding memory, longing, and the weight of return. Yauch’s work suggests that spaces, like people, possess interiority. They bear the imprint of experience, accumulate residue, and quietly endure.</p>",
       "installation": [
         "assets/shows/losel-yauch-until-next-time/1.jpg",
         "assets/shows/losel-yauch-until-next-time/2.jpg",
@@ -481,7 +476,8 @@
         "assets/shows/losel-yauch-until-next-time/5.jpg",
         "assets/shows/losel-yauch-until-next-time/6.jpg"
       ],
-      "heroImage": "assets/shows/losel-yauch-until-next-time/hero.jpg"
+      "heroImage": "assets/shows/losel-yauch-until-next-time/hero.jpg",
+      "press": []
     },
     {
       "id": "atticus-wakefield-after-the-allegory",
@@ -2377,10 +2373,7 @@
     {
       "id": "losel-yauch",
       "name": "Losel Yauch",
-      "bio": [
-        "Losel Yauch is a Tibetan-American painter and textile artist. Born and raised in New York City, Yauch moved to London to complete her BA at Central Saint Martins, where she received the New Futures Graduate Art Prize upon graduating in 2022.",
-        "Her recent exhibitions include At This Hour, La Loma, Los Angeles (2024); Wells Art Contemporary, Somerset (2022); From Oblivion, With Love, Incubator (2022); Saatchi Art’s The Other Art Fair, London (2022); and Lazy Susan Gallery, New York City (2019)."
-      ]
+      "bio": "<p>Losel Yauch is a Tibetan-American painter and textile artist. Born and raised in New York City, Yauch moved to London to complete her BA at Central Saint Martins, where she received the New Futures Graduate Art Prize upon graduating in 2022.</p><p>Her recent exhibitions include - Felix Fair, La Loma, Los Angeles, CA (2026); Until Next Time, Incubator, New York, NY (2025); At This Hour, La Loma, Los Angeles (2024); Wells Art Contemporary, Somerset (2022); From Oblivion, With Love, Incubator (2022); Saatchi Art’s The Other Art Fair, London (2022); and Lazy Susan Gallery, New York City (2019).</p>"
     },
     {
       "id": "lucas-dupuy",
