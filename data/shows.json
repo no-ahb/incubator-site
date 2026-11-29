@@ -1,6 +1,30 @@
 {
   "exhibitions": [
     {
+      "id": "angels-exist",
+      "artistId": null,
+      "artist": "Angels Exist",
+      "title": "Angels Exist",
+      "dates": "5 – 31 December 2026",
+      "startISO": "2026-12-05",
+      "endISO": "2026-12-31",
+      "palette": "sap",
+      "pressRelease": "<p>Across religious traditions, the angel occupies a space between worlds: a bearer of messages, a witness to human events, a figure through which the invisible becomes briefly perceptible. Yet the experience of the angel need not depend on its appearance. It might be encountered in the transformation of a body, the presence of another person, the flight of a bird, or a change in the light falling across a landscape.</p>",
+      "installation": [],
+      "isGroup": true,
+      "groupArtists": [
+        "Charlie Boothright",
+        "Ronan Day-Lewis",
+        "Jungwon Jay Hur",
+        "Atticus Wakefield",
+        "Emily Wilcock",
+        "Losel Yauch",
+        "John Richard"
+      ],
+      "heroImage": "assets/shows/angels-exist/1795953546125-Screenshot_2026-11-18_at_20_23_33.jpg",
+      "press": []
+    },
+    {
       "id": "amelia-cross",
       "artistId": "amelia-cross",
       "artist": "Amelia Cross",
