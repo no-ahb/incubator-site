@@ -75,17 +75,20 @@ async function run(){
     const tab=async name=>{await button(name,p.locator('.inc-admin__tabs')).click();};
     const ready=()=>button('+ Add show').waitFor();
     const finish=async()=>{await p.locator('.inc-admin__flash[role=status]').waitFor();await p.locator('.inc-admin__tabs button:disabled').first().waitFor({state:'hidden'});};
-    const image=fs.readFileSync('assets/shows/lines-in-the-sand/1.jpg');
-    const pic=name=>({name,mimeType:'image/jpeg',buffer:image});
+    const pic = (name, source = 1) => ({
+      name,
+      mimeType: 'image/jpeg',
+      buffer: fs.readFileSync('assets/shows/lines-in-the-sand/' + source + '.jpg')
+    });
     await p.goto(base+'/admin/');
     await check('Staff sign-in',async()=>{await p.getByPlaceholder('Admin password').fill(env.ADMIN_PASSWORD);await button('Sign in').click();await ready();});
     await check('Solo show, biography, press release, article and three photos',async()=>{
       await button('+ Add show').click();await p.getByLabel('Artist *',{exact:true}).fill('Audit Artist');
       await p.getByLabel('Exhibition title',{exact:true}).fill('Autumn');await p.getByLabel('Start date').fill('2027-09-01');await p.getByLabel('End date').fill('2027-09-30');
       await p.locator('[contenteditable]').first().fill('Release copy');await p.locator('[contenteditable]').last().fill('Artist biography');
-      await p.locator('input[type=file]').nth(0).setInputFiles(pic('hero.jpg'));await p.locator('input[type=file]').nth(1).setInputFiles([pic('one.jpg'),pic('two.jpg')]);
+      await p.locator('input[type=file]').nth(0).setInputFiles(pic('hero.jpg'));await p.locator('input[type=file]').nth(1).setInputFiles([pic('one.jpg',2),pic('two.jpg',3)]);
       await button('+ Add press article').click();await p.getByLabel('Publication',{exact:true}).fill('Journal');await p.getByLabel('Article title').fill('Interview');await p.getByLabel('Article link').fill('https://example.org/interview');
-      await button('Add show',p.locator('form')).click();await ready();const s=site.exhibitions[0];assert.equal(s.installation.length,2);assert.ok(s.heroImage&&s.pressRelease.includes('Release')&&s.press.length===1&&site.artists[0].bio.includes('biography'));assert.equal(files.size,1);
+      await button('Add show',p.locator('form')).click();await ready();const s=site.exhibitions[0];assert.equal(s.installation.length,2);assert.ok(s.heroImage&&s.pressRelease.includes('Release')&&s.press.length===1&&site.artists[0].bio.includes('biography'));assert.equal(files.size,3);assert.equal(new Set([s.heroImage,...s.installation]).size,3);assert.equal(commits.size,1);
     });
     await check('Reload then edit, hide and unhide',async()=>{
       await p.reload();await ready();await button('Edit').first().click();await p.getByLabel('Exhibition title',{exact:true}).fill('Autumn revised');await button('Save changes').click();await ready();assert.equal(site.exhibitions[0].title,'Autumn revised');
@@ -107,7 +110,7 @@ async function run(){
       await tab('Issues');await button('+ New issue').click();await p.getByLabel('Title',{exact:true}).fill('Fixture issue');await p.getByLabel('Description').fill('Sample gallery request');await button('Create issue').click();await p.getByText('#1 — Fixture issue').waitFor();assert.equal(issues.length,1);
     });
     await check('Editor at mobile width',async()=>{await tab('Shows');await button('+ Add show').click();await accessibility(p,'New show');record('layout',{screen:'new-show',viewport:390,width:await p.evaluate(()=>document.documentElement.scrollWidth)});});
-    await check('Discard draft on tab change',async()=>{await p.getByLabel('Artist *',{exact:true}).fill('Unfinished artist');await tab('About');await tab('Add show');assert.equal(await p.getByLabel('Artist *',{exact:true}).inputValue(),'Unfinished artist');});
+    await check('Keep draft on tab change',async()=>{await p.getByLabel('Artist *',{exact:true}).fill('Unfinished artist');await tab('About');await tab('Add show');assert.equal(await p.getByLabel('Artist *',{exact:true}).inputValue(),'Unfinished artist');});
     await check('Dates, upload retry and loss of a save confirmation',async()=>{
       await tab('Shows');await button('+ Add show').click();await p.getByLabel('Artist *',{exact:true}).fill('Retry Example');
       await p.getByLabel('Start date').fill('2027-09-20');await p.getByLabel('End date').fill('2027-09-01');await button('Add show',p.locator('form')).click();await p.getByText('The end date is before the start date.').waitFor();
