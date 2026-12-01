@@ -44,7 +44,7 @@ const worker=vm.createContext({Request,Response,Headers,URL,TextEncoder,TextDeco
 vm.runInContext(fs.readFileSync('worker/worker.js','utf8').replace('import { EmailMessage } from "cloudflare:email";','').replace('export default {','this.worker = {'),worker);
 async function check(name,fn){try{await fn();results.push([name,'pass']);}catch(e){results.push([name,'failure',e.message.slice(0,360)]);}record('flow',{result:results.at(-1)});}
 async function accessibility(p,name){
-  await p.addScriptTag({content:axe.source});
+  await p.evaluate(axe.source);
   const violations=await p.evaluate(async()=> (await axe.run(document,{runOnly:{type:'tag',values:['wcag2a','wcag2aa','wcag21a','wcag21aa']}})).violations.map(v=>({id:v.id,impact:v.impact,count:v.nodes.length,examples:v.nodes.slice(0,2).map(n=>({target:n.target,summary:n.failureSummary?.slice(0,200)}))})));
   record('accessibility',{name,violations});
 }

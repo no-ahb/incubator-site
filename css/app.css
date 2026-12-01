@@ -497,3 +497,7 @@ html { scroll-behavior: smooth; }
   .mock .inc-press-item { grid-template-columns: minmax(0,1fr) auto; }
   .inc-press-item__title, .inc-press-item__pub { min-width: 0; overflow-wrap: anywhere; }
 }
+
+@media (prefers-contrast: more) {
+  .inc-btn { background-color: #087234; color: #fff; }
+}

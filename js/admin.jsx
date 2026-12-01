@@ -11,7 +11,7 @@
 const { useState: adState, useEffect: adEffect, useRef: adRef } = React;
 
 const ADMIN_ENDPOINT = (window.REPORT_ISSUE_ENDPOINT || "").trim();
-const ADMIN_PW_KEY = "inc_admin_pw";
+const ADMIN_PW_KEY = "inc_staff_session";
 const AD_MAX_DIM = 1600;
 const AD_JPEG_Q = 0.82;
 const AD_MAX_RAW_BYTES = 25 * 1024 * 1024; // guard against reading absurd files
@@ -69,7 +69,7 @@ function adResizeImage(file) {
 function adAuthFetch(path, pw, options = {}) {
   return fetch(ADMIN_ENDPOINT + path, {
     ...options,
-    headers: { "X-Admin-Password": pw, ...(options.headers || {}) },
+    headers: { ...(path === "/admin/login" ? {"X-Admin-Password":pw} : {Authorization:"Bearer " + pw}), ...(options.headers || {}) },
   });
 }
 
@@ -131,8 +131,9 @@ function AdminLogin({ onAuthed }) {
       const res = await adAuthFetch("/admin/login", pw, { method: "POST" });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || "Sign-in failed.");
-      sessionStorage.setItem(ADMIN_PW_KEY, pw);
-      onAuthed(pw);
+      if (!data.session || data.contract !== 2) throw new Error("The publishing backend is being updated. Try again shortly.");
+      sessionStorage.setItem(ADMIN_PW_KEY, data.session);
+      onAuthed(data.session);
     } catch (err) {
       setError(err.message || "Sign-in failed.");
       setBusy(false);
@@ -213,6 +214,7 @@ function AdminImagePicker({ label, multiple, items, onChange }) {
       if (!AD_ALLOWED_MIME.has(file.type)) { setErr("Only PNG, JPEG, WEBP or GIF."); continue; }
       if (file.size > AD_MAX_RAW_BYTES) { setErr("That image is too large."); continue; }
       const key = crypto.randomUUID();
+      if (!multiple) for (const old of items) draftFiles.delete(old.key);
       draftFiles.set(key,file);
       next.push({key,fileName:file.name,file});
     }
@@ -328,7 +330,7 @@ function RichTextEditor({ value, onChange, roles, ariaLabel }) {
       className="inc-rte__btn"
       title={title}
       // mousedown+preventDefault keeps the text selection while the button is pressed
-      aria-label={title}
+      aria-label={typeof label === "string" ? label + " " + title : title}
       onMouseDown={e => e.preventDefault()}
       onClick={() => {
         ref.current.focus();
@@ -549,7 +551,7 @@ function AdminShowForm({ pw, existing, artists, onSaved, onCancel, onWorking }) 
 
       <div className="inc-admin__actions">
         <button type="submit" className="inc-report__btn" disabled={busy}>{busy ? "Working…" : existing ? "Save changes" : "Add show"}</button>
-        <button type="button" className="inc-admin__btn-ghost" onClick={() => { if (!Object.keys(draft.base).length || window.confirm("Discard this exhibition draft?")) { draft.clear(); onCancel(); } }} disabled={busy}>Cancel</button>
+        <button type="button" className="inc-admin__btn-ghost" onClick={() => { if (window.confirm("Discard this exhibition draft?")) { draft.clear(); onCancel(); } }} disabled={busy}>Cancel</button>
       </div>
     </fieldset></form>
   );
@@ -968,7 +970,7 @@ function AdminPressForm({ pw, site, onSaved, onWorking }) {
 /* ---------- SCREEN -------------------------------------------------------- */
 function AdminScreen() {
   const [pw, setPw] = adState("");
-  adEffect(() => { setPw(sessionStorage.getItem(ADMIN_PW_KEY) || ""); }, []);
+  adEffect(() => { sessionStorage.removeItem("inc_admin_pw");setPw(sessionStorage.getItem(ADMIN_PW_KEY) || ""); }, []);
   const authed = !!pw; // signed in iff we hold a password
   if (!ADMIN_ENDPOINT) {
     return (
@@ -1026,6 +1028,7 @@ function AdminWorkspace({ pw, signOut }) {
   const [site, setSite] = adState(null);
   const [loadError, setLoadError] = adState("");
   const [revision, setRevision] = adState(0);
+  const [formVersion,setFormVersion] = adState(0);
   const [flash, setFlash] = adState("");
   const [receipt,setReceipt] = adState(()=>sessionStorage.getItem("inc-receipt") || "");
   const [working,onWorking] = adState(false);
@@ -1067,7 +1070,7 @@ function AdminWorkspace({ pw, signOut }) {
     afterSave(hidden ? "Exhibition unlisted." : "Exhibition listed.",result);
   }
   function afterContentSave(result) {
-    setFlash("Saved."); acknowledge(result); setRevision(n=>n+1);
+    setFlash("Saved."); acknowledge(result); setFormVersion(n=>n+1);
   }
 
   return (
@@ -1112,9 +1115,9 @@ function AdminWorkspace({ pw, signOut }) {
           />
         )}
 
-        {site && tab === "about" && <AdminAboutForm pw={pw} key={revision} site={site} onWorking={onWorking} onSaved={afterContentSave} />}
-        {site && tab === "contact" && <AdminContactForm pw={pw} key={revision} site={site} onWorking={onWorking} onSaved={afterContentSave} />}
-        {site && tab === "press" && <AdminPressForm pw={pw} key={revision} site={site} onWorking={onWorking} onSaved={afterContentSave} />}
+        {site && tab === "about" && <AdminAboutForm pw={pw} key={formVersion} site={site} onWorking={onWorking} onSaved={afterContentSave} />}
+        {site && tab === "contact" && <AdminContactForm pw={pw} key={formVersion} site={site} onWorking={onWorking} onSaved={afterContentSave} />}
+        {site && tab === "press" && <AdminPressForm pw={pw} key={formVersion} site={site} onWorking={onWorking} onSaved={afterContentSave} />}
 
         {tab === "issues" && <AdminIssues pw={pw} />}
       </div>

@@ -26,7 +26,7 @@ const galleryFixture = {
 function workerHarness(initial = galleryFixture, { conflictOnce } = {}) {
   let data = structuredClone(initial), writes = 0;
   const context = vm.createContext({
-    Request, Response, Headers, URL, TextEncoder, TextDecoder, atob, btoa, console,
+    crypto:require("node:crypto").webcrypto, Request, Response, Headers, URL, TextEncoder, TextDecoder, atob, btoa, console,
     fetch: async (url, init) => {
       if (!url.startsWith('https://api.github.com/repos/test/site')) throw new Error('Unexpected URL: ' + url);
       if (!url.includes('/contents/')) return Response.json({});

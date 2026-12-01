@@ -68,3 +68,25 @@ test('explicitly clearing hero and biography persists; omitted fields preserve c
   assert.equal(h.data.exhibitions.find(e => e.id === original.id).heroImage, undefined);
   assert.equal(h.data.artists.find(a => a.id === original.artistId).bio, '');
 });
+
+test('stale edits to the same field require a decision, and retries recover the original create', async () => {
+  const harness = workerHarness();
+  const original = structuredClone(harness.data.exhibitions[0]);
+  await harness.save({...original,title:'First revision'},undefined,{baseShow:original});
+  const conflict = await harness.save({...original,title:'Second revision'},undefined,{baseShow:original});
+  assert.equal(conflict.status,409);
+  assert.equal(harness.data.exhibitions[0].title,'First revision');
+  const key='e702a608-f35c-4a20-856e-6dad251e4252';
+  const a=await harness.save({artist:'Same draft'},undefined,{requestId:key});
+  const b=await harness.save({artist:'Same draft'},undefined,{requestId:key});
+  assert.equal((await a.json()).id,(await b.json()).id);
+  assert.equal(harness.writes,2);
+});
+
+test('an artist biography survives moving their final solo appearance to a group', async () => {
+  const harness=workerHarness();
+  const first=harness.data.exhibitions[0];
+  const res=await harness.save({...first,isGroup:true,title:'Group',groupArtists:[first.artist]});
+  assert.equal(res.status,200);
+  assert.equal(harness.data.artists.find(a=>a.id===first.artistId).bio,'<p>Biography.</p>');
+});

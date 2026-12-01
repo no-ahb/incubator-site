@@ -55,7 +55,7 @@ function corsHeaders(origin, allowed) {
   return {
     "Access-Control-Allow-Origin": ok ? origin : allowed[0] || "null",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-Admin-Password",
+    "Access-Control-Allow-Headers": "Content-Type, X-Admin-Password, Authorization",
     "Access-Control-Max-Age": "86400",
     Vary: "Origin",
   };
@@ -302,7 +302,7 @@ async function commitJsonUpdate(env, owner, repo, path, mutate, images = []) {
     if (outcome.error) return { status: outcome.status, error: outcome.error };
 
     if (outcome.replay) {
-      const commits = await gh(env, `/repos/${owner}/${repo}/commits?path=data/shows.json&per_page=1`);
+      const commits = await gh(env, `/repos/${owner}/${repo}/commits?path=data/shows.json&per_page=1`, {method:"GET"});
       return {ok:true, commit:commits.ok ? (await commits.json())[0]?.sha : null, data};
     }
     const res = images.length ? await writeWithImages(env, owner, repo, data, sha, outcome.message, images) :
@@ -354,6 +354,21 @@ async function createLabeledIssue(env, owner, repo, payload, cors) {
    ADMIN  (POST/GET /admin/*)  — password-gated
    =========================================================================== */
 
+// A short-lived staff session is invalidated when the shared password rotates.
+async function sessionSignature(secret, value) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw",enc.encode(secret),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+  const signature = new Uint8Array(await crypto.subtle.sign("HMAC",key,enc.encode("incubator-staff:" + value)));
+  return Array.from(signature,b=>b.toString(16).padStart(2,"0")).join("");
+}
+async function issueSession(env) {
+  const value = "v1." + (Math.floor(Date.now()/1000)+14400) + "." + crypto.randomUUID();
+  return value + "." + await sessionSignature(env.ADMIN_PASSWORD,value);
+}
+async function validSession(request,env) {
+  const token = (request.headers.get("Authorization") || "").match(/^Bearer (v1\.(\d{10})\.[0-9a-f-]{36})\.([a-f0-9]{64})$/);
+  return token && +token[2] > Date.now()/1000 && safeEqual(await sessionSignature(env.ADMIN_PASSWORD,token[1]),token[3]);
+}
 // Returns null when authorised, or a Response when it should be rejected.
 // Wrong passwords are counted per client IP through the ADMIN_LIMITER binding
 // (wrangler.toml) so the shared password can't be brute-forced from a script;
@@ -363,6 +378,7 @@ async function requireAdmin(request, env, cors) {
   if (!env.ADMIN_PASSWORD) {
     return json({ ok: false, error: "Admin not configured (missing ADMIN_PASSWORD)." }, 500, cors);
   }
+  if (await validSession(request,env)) return null;
   const provided = request.headers.get("X-Admin-Password") || "";
   if (!safeEqual(provided, env.ADMIN_PASSWORD)) {
     if (env.ADMIN_LIMITER) {
@@ -397,7 +413,21 @@ async function adminGate(request, env, cors) {
 // Parse a JSON body, returning { payload } or { error: Response }.
 async function readJsonBody(request, cors) {
   try {
-    return { payload: await request.json() };
+    if (tooLarge(request)) return {error:json({error:"Submission too large."},413,cors)};
+    const reader = request.body?.getReader();
+    if (!reader) return {error:json({error:"Missing submission."},400,cors)};
+    const decoder = new TextDecoder(), chunks = [];
+    let size=0;
+    for (;;) {
+      const {done,value} = await reader.read();
+      if (done) break;
+      size+=value.byteLength;
+      if (size>MAX_REQUEST_BYTES) { await reader.cancel(); return {error:json({error:"Submission too large."},413,cors)}; }
+      chunks.push(decoder.decode(value,{stream:true}));
+    }
+    const payload = JSON.parse(chunks.join("") + decoder.decode());
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return {error:json({error:"Expected a form submission."},400,cors)};
+    return {payload};
   } catch (_) {
     return { error: json({ ok: false, error: "Invalid JSON." }, 400, cors) };
   }
@@ -407,7 +437,7 @@ async function readJsonBody(request, cors) {
 async function handleAdminLogin(request, env, cors) {
   const denied = await requireAdmin(request, env, cors);
   if (denied) return denied;
-  return json({ ok: true }, 200, cors);
+  return json({ ok:true, session:await issueSession(env), contract:2 }, 200, cors);
 }
 
 // GET /admin/health — can the Worker still talk to GitHub? A read-only probe of
@@ -523,6 +553,22 @@ function normalizeRich(value) {
 
 // Build a clean show entry from posted fields, preserving the field shape the
 // site reads. Unknown fields are dropped.
+function validImagePath(path) {
+  if (typeof path !== "string") return false;
+  return /^assets\/[\w./ -]+\.(?:jpe?g|png|webp|gif|avif)$/i.test(path) && !path.split("/").includes("..");
+}
+function validSection(name,value) {
+  const record = v => v && typeof v === "object" && !Array.isArray(v);
+  const strings = v => Array.isArray(v) && v.every(x=>typeof x==="string");
+  if(name==="press") return Array.isArray(value) && value.every(g=>record(g) && /^[1-9]\d{3}$/.test(g.year) && Array.isArray(g.items) &&
+    g.items.every(it=>record(it) && typeof it.title==="string" && it.title.trim() && (!it.href || safeHttpUrl(it.href))));
+  if(!record(value)) return false;
+  if(name==="about") return (typeof value.paragraphs==="string" || strings(value.paragraphs)) && (!value.image || validImagePath(value.image)) &&
+    Array.isArray(value.team) && value.team.every(m=>record(m) && typeof m.name==="string" && typeof m.role==="string");
+  return ["addressLines","hours"].every(k=>strings(value[k]) || typeof value[k]==="string") &&
+    ["instagramUrl","mailingListUrl"].every(k=>!value[k] || safeHttpUrl(value[k])) &&
+    Object.keys(value).every(k=>["addressLines","hours"].includes(k) || typeof value[k]==="string");
+}
 function normalizeShow(input) {
   // Group shows have no single artist: the title names the show and the
   // participant list carries the artists, so there's no per-artist page to key.
@@ -598,6 +644,9 @@ async function handleAdminSaveShow(request, env, cors) {
   const payload = body.payload;
 
   const input = payload.show || {};
+  if (!input || typeof input!=="object" || Array.isArray(input) ||
+      (input.installation !== undefined && !Array.isArray(input.installation)) ||
+      (input.groupArtists !== undefined && (!Array.isArray(input.groupArtists) || input.groupArtists.some(n=>typeof n!=="string")))) return json({error:"Invalid exhibition fields."},400,cors);
   const requestId = payload.requestId;
   if (requestId !== undefined && !/^[0-9a-f-]{36}$/i.test(requestId)) return json({error:"Invalid draft ID."},400,cors);
   if ([input.startISO,input.endISO].some(v=>v && (!/^\d{4}-\d{2}-\d{2}$/.test(v) || isNaN(Date.parse(v)) || new Date(v).toISOString().slice(0,10)!==v)) ||
@@ -639,6 +688,11 @@ async function handleAdminSaveShow(request, env, cors) {
     }
     const idx = data.exhibitions.findIndex((e) => e.id === show.id);
     if (isEdit && idx < 0) return { status: 404, error: "This exhibition no longer exists. Reload the list before editing." };
+    // Allow existing historical references to survive an unrelated edit.
+    const oldImages = [data.exhibitions[idx]?.heroImage,...(data.exhibitions[idx]?.installation || [])];
+    if ([show.heroImage,...show.installation].some(path=>path && !oldImages.includes(path) && !validImagePath(path))) {
+      return {status:400,error:"Choose an uploaded exhibition image before saving."};
+    }
     const prevArtistId = idx >= 0 ? data.exhibitions[idx].artistId : null;
     if (idx >= 0 && payload.baseShow) {
       const merged = mergeEditedFields(normalizeShow(payload.baseShow), normalizeShow(data.exhibitions[idx]), show);
@@ -787,6 +841,7 @@ async function handleAdminSaveContent(request, env, cors) {
     const sections = [];
     for (const [name,normalize] of Object.entries({about:normalizeAbout,contact:normalizeContact,press:normalizePress})) {
       if (!Object.hasOwn(payload,name)) continue;
+      if (!validSection(name,payload[name])) return {status:400,error:"Check the " + name + " fields before saving."};
       const desired = normalize(payload[name]);
       if (payload.base && Object.hasOwn(payload.base,name) && !equalField(payload.base[name],data[name])) {
         if (name === "press") {
@@ -927,20 +982,28 @@ async function handleScheduled(env) {
     return;
   }
   const shows = data && Array.isArray(data.exhibitions) ? data.exhibitions : [];
-  const target = isoDaysFromNow(REMINDER_LEAD_DAYS);
-  const ending = shows.filter((e) => !e.hidden && e.endISO === target);
+  const target = isoDaysFromNow(REMINDER_LEAD_DAYS), today = isoDaysFromNow(0);
+  const ending = shows.filter(e => !e.hidden && e.endISO >= today && e.endISO <= target);
 
   for (const show of ending) {
     const name = show.title || show.artist || "the current exhibition";
     const when = show.dates || target;
     const subject = `Reminder: “${name}” ends ${when} — upload the next show`;
     const body =
-      `“${name}” ends on ${when} (in ${REMINDER_LEAD_DAYS} days).\n\n` +
+      `“${name}” ends on ${when} on ${show.endISO}.\n\n` +
       `Please add the next exhibition's details on the admin page so the site ` +
       `switches over in time:\n${ADMIN_URL}\n\n` +
       `Until the next show is published, the site will label this one ` +
       `“Most recent exhibition”.\n`;
     try {
+      // Atomically claim each show/date once, even on overlapping cron runs.
+      // An ambiguous mail response requires checking delivery before a manual retry.
+      const key = "ops/reminders/" + slugify(show.id) + "-" + show.endISO + ".json";
+      const claim = await writeRepoJson(env,owner,repo,key,{claimedAt:new Date().toISOString()},null,"Reserve gallery reminder");
+      if (!claim.ok) {
+        if (claim.status===422 || claim.status===409) continue;
+        throw new Error("Reminder claim failed (" + claim.status + ")");
+      }
       await env.SEND_EMAIL.send(
         new EmailMessage(from, REMINDER_TO, buildReminderMime(from, REMINDER_TO, subject, body))
       );

@@ -36,6 +36,16 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/browser-check" --no-audit --no-fund --ignore-scripts playwright-core@1.65.1 axe-core@4.14.1
           export CHROME_BIN="$(command -v google-chrome)"
           node tests/staff-browser.cjs
+      - name: Compare candidate with the public gallery
+        if: github.ref == 'refs/heads/codex/gallery-reliability-dec01'
+        env:
+          NODE_PATH: ${{ runner.temp }}/browser-check/node_modules
+        run: CHROME_BIN="$(command -v google-chrome)" node tests/public-release.cjs
+      - uses: actions/upload-artifact@v4
+        if: always() && github.ref == 'refs/heads/codex/gallery-reliability-dec01'
+        with:
+          name: public-visual-comparison
+          path: ${{ runner.temp }}/gallery-visuals
       - uses: actions/upload-pages-artifact@v4
         with:
           path: _site

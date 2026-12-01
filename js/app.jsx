@@ -93,9 +93,7 @@ function MobileMenu({ open, onNav, onClose }) {
           return (
             <>
               <span>{(c.addressLines || []).join(", ")}</span>
-              <a href={c.instagramUrl} target="_blank" rel="noopener">
-                {c.instagramHandle}
-              </a>
+              {c.instagramUrl && <a href={c.instagramUrl} target="_blank" rel="noopener">{c.instagramHandle}</a>}
             </>
           );
         })()}
