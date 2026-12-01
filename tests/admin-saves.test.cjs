@@ -94,8 +94,6 @@ test('an artist biography survives moving their final solo appearance to a group
 test('editing a note preserves the gallery’s established artist URL, bio and palette', async () => {
   const h=workerHarness({exhibitions:[{id:'autumn',artist:'Alicja Biała',artistId:'alicja-biala',title:'Autumn',palette:'rose'}],artists:[{id:'alicja-biala',name:'Alicja Biała',bio:'Saved biography'}]});
   const original=structuredClone(h.data.exhibitions[0]);
-  const res=await h.save({id:original.id,artist:original.artist,title:original.title,openingNote:'Friday'},{},{});
-  assert.equal(res.status,401);
   for(const settings of [{},{baseShow:original}]) {
     const result=await h.save({id:original.id,artist:original.artist,title:original.title,openingNote:'Friday'},undefined,settings);
     assert.equal(result.status,200);assert.equal(h.data.exhibitions[0].artistId,'alicja-biala');

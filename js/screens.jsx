@@ -118,7 +118,7 @@ function HomeScreen({ onNav }) {
             className="inc-card"
             onClick={(e) => { navClick(e, onNav, "/exhibitions/" + next.id); }}
           >
-            <Poster ex={next} size="card" />
+            <Poster ex={next} size="card" sizes="(max-width: 720px) 50vw, 25vw" />
           </a>
           <div className="inc-coming__meta">
             {/* When the show has its own opening line, don't derive a second

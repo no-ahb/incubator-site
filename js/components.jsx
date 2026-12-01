@@ -147,14 +147,14 @@ function Header({ route, onNav, onOpenMenu, compact, menuOpen }) {
 }
 
 /* ---------- POSTER -------------------------------------------------------- */
-function Poster({ ex, size = "card" }) {
+function Poster({ ex, size = "card", sizes }) {
   // Shows with a real hero photo show it; the rest keep the palette identity.
   if (ex.heroImage) {
     return (
       <div className={"inc-poster inc-poster--" + size + " inc-poster--photo"}>
         <img
           className="inc-poster__img"
-          {...imageProps(ex.heroImage, size === "hero" ? "100vw" : "(max-width: 720px) 50vw, 25vw")}
+          {...imageProps(ex.heroImage, size === "hero" ? "100vw" : sizes)}
           alt={[ex.artist, ex.title].filter(Boolean).join(" — ") || "Exhibition"}
           // The hero is the largest thing above the fold: fetch it at once
           // rather than lazily, so the page doesn't sit on a blank block.
@@ -274,7 +274,7 @@ function ExhibitionCard({ ex, onNav, eyebrow }) {
       href={"/exhibitions/" + ex.id}
       onClick={(e) => { navClick(e, onNav, "/exhibitions/" + ex.id); }}
     >
-      <Poster ex={ex} size="card" />
+      <Poster ex={ex} size="card" sizes="(max-width: 720px) 50vw, 25vw" />
       <div className="inc-card__meta">
         {eyebrow ? <span className="inc-card__flag">{eyebrow}</span> : null}
         <span className="inc-card__dates">{ex.dates}</span>

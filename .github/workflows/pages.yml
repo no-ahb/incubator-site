@@ -49,9 +49,43 @@ jobs:
       - uses: actions/upload-pages-artifact@v4
         with:
           path: _site
-  deploy:
+  worker:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: build
+    runs-on: ubuntu-latest
+    environment: gallery-worker-production
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check deployed staff backend
+        id: version
+        run: |
+          release="$(git rev-parse HEAD:worker)"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          active="$(curl --silent --max-time 15 -H 'Origin: https://www.incubatorart.com' https://incubator-report-issue.noahberrie7.workers.dev/version | jq -r '.revision // empty')"
+          if [ "$release" != "$active" ]; then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
+      - name: Deploy the gallery Worker
+        if: steps.version.outputs.changed == 'true'
+        working-directory: worker
+        env:
+          CLOUDFLARE_ACCOUNT_ID: fafeeba51aaa30503566440b5fad1e89
+          CLOUDFLARE_API_TOKEN: ${{ secrets.GALLERY_WORKER_DEPLOY_TOKEN }}
+          RELEASE: ${{ steps.version.outputs.release }}
+        run: npx --yes wrangler@4.170.0 deploy --no-bundle --keep-vars --var "RELEASE:$RELEASE"
+      - name: Verify the production API before publishing the editor
+        env:
+          RELEASE: ${{ steps.version.outputs.release }}
+        run: |
+          for attempt in $(seq 1 12); do
+            if curl -fsS -H 'Origin: https://www.incubatorart.com' https://incubator-report-issue.noahberrie7.workers.dev/version | jq -e --arg rev "$RELEASE" '.contract == 2 and .revision == $rev'; then exit 0; fi
+            sleep 5
+          done
+          exit 1
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [build, worker]
     runs-on: ubuntu-latest
     permissions:
       pages: write

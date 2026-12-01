@@ -134,7 +134,7 @@ async function build() {
   await fs.writeFile(path.join(out,'artists/index.html'), '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex, follow"><meta http-equiv="refresh" content="0;url=/"><title>Incubator</title><link rel="canonical" href="https://www.incubatorart.com/"></head><body><a href="/">Continue to Incubator</a></body></html>');
   await fs.writeFile(path.join(out,'sitemap.xml'),'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' + routes.map(r => `  <url><loc>https://www.incubatorart.com${escape(pagePath(r))}</loc></url>`).join('\n') + '\n</urlset>\n');
   await fs.writeFile(path.join(out,'robots.txt'),'User-agent: *\nAllow: /\n\nSitemap: https://www.incubatorart.com/sitemap.xml\n');
-  await fs.writeFile(path.join(out,'build-info.json'),json({builtAt:renderDate,routes:routes.length,images:refs.size,appBytes:publicApp.size,commit:process.env.CF_PAGES_COMMIT_SHA || process.env.GITHUB_SHA || null,workerContract:2}));
+  await fs.writeFile(path.join(out,'build-info.json'),json({builtAt:renderDate,routes:routes.length,images:refs.size,appBytes:publicApp.size,commit:process.env.CF_PAGES_COMMIT_SHA || process.env.GITHUB_SHA || null,host:process.env.CF_PAGES ? "cloudflare" : "github",workerContract:2}));
   console.log(`Built ${routes.length} public pages, ${refs.size} responsive images; app ${Math.round(publicApp.size/1024)} KB.`);
   dom.window.close();
 }

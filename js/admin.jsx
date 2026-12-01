@@ -47,19 +47,18 @@ function adResizeImage(file) {
     const img = new Image();
     img.onload = () => {
       URL.revokeObjectURL(url);
-      let { width, height } = img;
-      const longest = Math.max(width, height);
-      if (longest > AD_MAX_DIM) {
-        const scale = AD_MAX_DIM / longest;
-        width = Math.round(width * scale);
-        height = Math.round(height * scale);
-      }
-      const canvas = document.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext("2d");
-      ctx.drawImage(img, 0, 0, width, height);
-      resolve(canvas.toDataURL("image/jpeg", AD_JPEG_Q));
+      try {
+        const scale = Math.min(1, AD_MAX_DIM / Math.max(img.naturalWidth,img.naturalHeight));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1,Math.round(img.naturalWidth*scale));
+        canvas.height = Math.max(1,Math.round(img.naturalHeight*scale));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("The browser could not prepare the photo.");
+        ctx.drawImage(img,0,0,canvas.width,canvas.height);
+        const result=canvas.toDataURL("image/jpeg",AD_JPEG_Q);
+        if (!result.startsWith("data:image/jpeg;base64,")) throw new Error("The browser could not export the photo.");
+        resolve(result);
+      } catch (error) { reject(error); }
     };
     img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("Could not read that image.")); };
     img.src = url;
@@ -617,6 +616,7 @@ function AdminShows({ pw, shows, onEdit, onToggle }) {
 
   return (
     <div className="inc-admin__shows">
+      <p className="inc-admin__hint">Hide unlists a show. Previously shared image links can still open.</p>
       {error ? <p className="inc-report__error">{error}</p> : null}
       <ul className="inc-admin__list">
         {shows.map((s) => (
@@ -1011,7 +1011,7 @@ function AdminScreen() {
     return ()=>window.removeEventListener("inc-staff-signin",expired);
   },[]);
   adEffect(() => { sessionStorage.removeItem("inc_admin_pw");setPw(sessionStorage.getItem(ADMIN_PW_KEY) || ""); }, []);
-  const authed = !!pw; // signed in iff we hold a password
+  const authed = !!pw;
   if (!ADMIN_ENDPOINT) {
     return (
       <main className="inc-main"><div className="container inc-admin">
@@ -1055,7 +1055,7 @@ function AdminPublication({pw,commit}) {
         const live = await fetch("/build-info.json", {cache:"no-store"}).then(r=>r.json());
         if (live.commit === commit) next="Live";
         else if (live.commit) {
-          const response = await adAuthFetch("/admin/publication?saved=" + commit + "&live=" + live.commit,pw);
+          const response = await adAuthFetch("/admin/publication?saved=" + commit + "&live=" + live.commit + "&host=" + (live.host || "github"),pw);
           if (response.ok) next=(await response.json()).state;
         } else next="Publishing";
       } catch {}

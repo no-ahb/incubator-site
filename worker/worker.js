@@ -981,12 +981,8 @@ function buildReminderMime(from, to, subject, body) {
   ].join("\r\n");
 }
 
-// Runs on the cron trigger: if a visible show ends in exactly REMINDER_LEAD_DAYS,
-// email the gallery so the next show's details get uploaded in time. No-ops
-// unless Email Routing (SEND_EMAIL) and REMINDER_FROM are configured.
-// Assumes a single daily cron run: the exact-day match sends once (no de-dup
-// state), so keep the crons entry to one run per day. A dropped run means that
-// day's reminder is missed — acceptable for a low-stakes nudge.
+// Claim eligible reminders once. A later daily run catches missed days before
+// the actual closing date. Delivery remains disabled until email is configured.
 async function handleScheduled(env) {
   const from = (env.REMINDER_FROM || "").trim();
   if (!env.SEND_EMAIL || !from || !env.GITHUB_TOKEN) return;
@@ -1060,7 +1056,7 @@ export default {
 
     try {
       // Admin routes (all password-gated inside their handlers).
-      if (path === "/version" && request.method === "GET") return json({contract:2},200,cors);
+      if (path === "/version" && request.method === "GET") return json({contract:2,revision:env.RELEASE || null},200,cors);
       if (path === "/admin/content" && request.method === "GET") {
         const gate = await adminGate(request,env,cors);
         if (gate.error) return gate.error;
@@ -1076,6 +1072,12 @@ export default {
         const prefix = `/repos/${gate.owner}/${gate.repo}`;
         const compared = await gh(env,prefix + "/compare/" + saved + "..." + live + "?per_page=1");
         if (compared.ok && ["ahead","identical"].includes((await compared.json()).status)) return json({state:"Live"},200,cors);
+        if (params.get("host")==="cloudflare") {
+          const checks=await gh(env,prefix + "/commits/" + saved + "/check-runs?check_name=Cloudflare%20Pages");
+          if (!compared.ok || !checks.ok) return json({state:"Status unavailable"},200,cors);
+          const check=(await checks.json()).check_runs?.[0];
+          return json({state:check && ["failure","timed_out","action_required"].includes(check.conclusion) ? "Publish failed" : "Publishing"},200,cors);
+        }
         const runs = await gh(env,prefix + "/actions/workflows/pages.yml/runs?head_sha=" + saved + "&per_page=1");
         const run = runs.ok && (await runs.json()).workflow_runs?.[0];
         const state = !compared.ok || !runs.ok ? "Status unavailable" : run && ["failure","timed_out","action_required"].includes(run.conclusion) ? "Publish failed" : compared.ok ? "Publishing" : "Status unavailable";

@@ -55,6 +55,8 @@ async function compare(browser) {
     const name=route.replaceAll('/','_')+width;
     await fs.writeFile(folder+'/'+name+'-before.png',baseline.screenshot);await fs.writeFile(folder+'/'+name+'-after.png',changed.screenshot);
     console.log('PUBLIC VISUAL',JSON.stringify(result));
+    assert.equal(result.identicalGeometry,true,route + " public layout at " + width);
+    assert.ok(result.meanChannelDifference <= 4 && result.changedPixelPercent <= 6,route + " screenshot changed beyond artwork sampling tolerance");
     if (!result.identicalGeometry) console.log('PUBLIC GEOMETRY',JSON.stringify({route,width,before:baseline.rects,after:changed.rects}));
   }
 }
