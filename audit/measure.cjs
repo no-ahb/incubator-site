@@ -20,7 +20,7 @@ async function crawl() {
   }
   record('routes',{count:routes.length,issues});
 }
-async function measure(browser,slug,mobile,trial) {
+async function measure(browser,slug,mobile,trial,saveData=false) {
   const c = await browser.newContext({viewport:mobile?{width:390,height:844}:{width:1440,height:900},deviceScaleFactor:mobile?2:1,isMobile:mobile,hasTouch:mobile});
   try {
     const p = await c.newPage(), session = await c.newCDPSession(p);
@@ -29,6 +29,7 @@ async function measure(browser,slug,mobile,trial) {
       await session.send('Network.emulateNetworkConditions',{offline:false,latency:150,downloadThroughput:200000,uploadThroughput:93750});
       await session.send('Emulation.setCPUThrottlingRate',{rate:4});
     }
+    if (saveData) await p.addInitScript(()=>Object.defineProperty(navigator.connection,'saveData',{get:()=>true}));
     await p.addInitScript(()=>{
       window.lab={lcp:0,cls:0};
       new PerformanceObserver(l=>{for(const e of l.getEntries()){window.lab.lcp=Math.round(e.startTime);window.lab.hero=e.element?.tagName}}).observe({type:'largest-contentful-paint',buffered:true});
@@ -42,21 +43,15 @@ async function measure(browser,slug,mobile,trial) {
       const local=resources.filter(x=>new URL(x.name).origin===location.origin);
       return {...window.lab,cls:Number(window.lab.cls.toFixed(3)),ttfb:Math.round(nav.responseStart),load:Math.round(nav.loadEventEnd),bytes:local.reduce((n,x)=>n+x.transferSize,nav.transferSize),requests:local.length+1,overflow:document.documentElement.scrollWidth>innerWidth,top:local.sort((a,b)=>b.transferSize-a.transferSize).slice(0,4).map(x=>[new URL(x.name).pathname,x.transferSize])};
     });
-    record('perf',{slug,mobile,trial,...values});
+    record('perf',{slug,mobile,trial,saveData,...values});
   }finally{await c.close();}
 }
 async function run(){
   const browser=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true});
   try {
-    const task=crawl();
-    for (const slug of ['/','/exhibitions/','/exhibitions/angels-exist/','/artists/amelia-cross/','/press/','/about/','/contact/']) {
-      for(const mobile of [false,true]){
-        for(let trial=1;trial<=(mobile&&['/','/exhibitions/','/exhibitions/angels-exist/'].includes(slug)?3:1);trial++){
-          try{await measure(browser,slug,mobile,trial);}catch(e){record('measurement-error',{slug,mobile,trial,error:e.message});}
-        }
-      }
+    for(let trial=1;trial<=3;trial++) {
+      for(const saveData of [false,true]) await measure(browser,'/exhibitions/',true,trial,saveData);
     }
-    await task;
   }finally{await browser.close();}
 }
 run().catch(e=>{console.error(e);process.exitCode=1});

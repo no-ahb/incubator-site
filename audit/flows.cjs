@@ -77,7 +77,7 @@ async function run(){
       await tab('Shows');await button('+ Add show').click();await p.getByLabel('Group show (multiple artists)').check();await p.getByLabel('Exhibition title *').fill('Winter Group');await p.getByPlaceholder('One name per line (or comma-separated).').fill('Audit Artist\nAnother Artist');await button('Add show',p.locator('form')).click();await ready();assert.equal(site.exhibitions.find(s=>s.isGroup).groupArtists.length,2);
     });
     await check('About copy, team member and gallery image',async()=>{
-      await tab('About');await p.locator('form textarea').fill('Gallery paragraph');await p.locator('input[type=file]').setInputFiles(pic('about.jpg'));await button('+ Add person').click();await p.getByLabel('Name',{exact:true}).last().fill('Gallery Staff');await p.getByLabel('Role',{exact:true}).last().fill('Registrar');await button('Save About page').click();await finish();assert.equal(site.about.team[0].name,'Gallery Staff');assert.ok(site.about.image);
+      await tab('About');await p.locator('form textarea').fill('Gallery paragraph');await p.locator('input[type=file]').setInputFiles(pic('about.jpg'));await button('+ Add person').click();await p.getByLabel('Name',{exact:true}).last().fill('Gallery Staff');await p.getByLabel('Role',{exact:true}).last().fill('Registrar');await Promise.all([p.waitForResponse(r=>r.url().endsWith('/admin/save-content')&&r.request().method()==='POST'),button('Save About page').click()]);await finish();assert.equal(site.about.team[0].name,'Gallery Staff');assert.ok(site.about.image);
     });
     await check('Contact details, hours and mailing list',async()=>{
       await tab('Contact');await p.locator('form textarea').nth(0).fill('Gallery street');await p.locator('form textarea').nth(1).fill('Saturday 11–6');await p.getByLabel('General enquiries email').fill('info@example.org');await p.getByPlaceholder('https://…').last().fill('https://example.org/subscribe');await button('Save Contact page').click();await finish();assert.equal(site.contact.enquiriesEmail,'info@example.org');assert.equal(site.contact.mailingListUrl,'https://example.org/subscribe');
@@ -104,9 +104,32 @@ async function run(){
       await second.getByLabel('Opening note (optional)').fill('New opening time');await button('Save changes',second).click();await button('+ Add show',second).waitFor();
       const saved=site.exhibitions.find(s=>s.artist==='Audit Artist');record('overlap',{title:saved.title,opening:saved.openingNote});await second.close();
     });
+    await check('Clear dates and inspect saved display text',async()=>{
+      await tab('Shows');await p.locator('.inc-admin__row').filter({hasText:'Autumn revised'}).getByText('Edit',{exact:true}).click();
+      await p.getByLabel('Start date').fill('');await p.getByLabel('End date').fill('');await button('Save changes').click();await ready();
+      const saved=site.exhibitions.find(s=>s.artist==='Audit Artist'); record('cleared-dates',{start:saved.startISO,end:saved.endISO,label:saved.dates});
+    });
+    await check('Keyboard formatting',async()=>{
+      await tab('Add show');const copy=p.locator('[contenteditable]').first();await copy.fill('Gallery text');await copy.press('Control+a');const bold=p.getByTitle('Bold (⌘B)').first();await bold.focus();await bold.press('Enter');record('keyboard-format',{markup:await copy.innerHTML()});
+    });
+    await p.emulateMedia({reducedMotion:'reduce'});
+    for (const name of ['Shows','Add show','About','Contact','Press','Issues']) {
+      await tab(name);
+      await accessibility(p,'staff '+name);
+      for(const width of [320,390,768,1440]){
+        await p.setViewportSize({width,height:844});
+        const overflow=await p.evaluate(w=>({doc:document.documentElement.scrollWidth,edges:[...document.querySelectorAll('main *')].filter(el=>el.getBoundingClientRect().right>w+1).slice(-6).map(el=>el.tagName+'.'+el.className)}),width);
+        record('widths',{name,width,...overflow});
+      }
+      await p.setViewportSize({width:390,height:844});
+    }
     await check('Staff sign-out',async()=>{await button('Sign out').click();await button('Sign in').waitFor();});
     for(const slug of ['/','/exhibitions/','/exhibitions/angels-exist/','/artists/amelia-cross/','/about/','/contact/','/press/','/admin/']) {
-      await p.goto(base+slug);await accessibility(p,slug);record('layout',{screen:slug,viewport:390,width:await p.evaluate(()=>document.documentElement.scrollWidth)});
+      await p.goto(base+slug);await p.evaluate(()=>document.fonts.ready);await accessibility(p,slug);
+      for (const width of [320,390,768,1440]){
+        await p.setViewportSize({width,height:844});record('widths',{name:slug,width,...await p.evaluate(w=>({doc:document.documentElement.scrollWidth,edges:[...document.querySelectorAll('main *')].filter(el=>el.getBoundingClientRect().right>w+1).slice(-6).map(el=>el.tagName+'.'+el.className)}),width)});
+      }
+      await p.setViewportSize({width:390,height:844});record('layout',{screen:slug,viewport:390,width:await p.evaluate(()=>document.documentElement.scrollWidth)});
     }
     await check('Mobile menu navigation, archive search and exhibition detail',async()=>{
       await p.goto(base+'/');await button('Menu').click();await p.locator('.inc-overlay').getByRole('link',{name:'Exhibitions',exact:true}).click();await p.getByLabel('Search exhibitions').fill('Angels Exist');await p.getByRole('link',{name:/Angels Exist/}).first().click();await p.getByRole('heading',{name:'Angels Exist',exact:true}).waitFor();await p.goBack();assert.equal(await p.getByLabel('Search exhibitions').inputValue(),'Angels Exist');
