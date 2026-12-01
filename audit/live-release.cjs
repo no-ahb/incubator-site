@@ -8,7 +8,13 @@ async function verify(origin) {
     assert.equal(response.status, 200, origin + path + ' response');
     return response;
   };
-  const info = await (await get('/build-info.json')).json();
+  let info;
+  for (let attempt = 0; attempt < 30; attempt++) {
+    info = await (await get('/build-info.json')).json();
+    if (info.commit === process.env.EXPECTED_COMMIT) break;
+    if (attempt === 0) console.log('Waiting for the release at ' + origin);
+    await pause(30000);
+  }
   assert.equal(info.commit, process.env.EXPECTED_COMMIT);
   const xml = await (await get('/sitemap.xml')).text();
   const robots = await (await get('/robots.txt')).text();
