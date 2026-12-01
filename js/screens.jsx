@@ -257,6 +257,7 @@ function ExhibitionsListScreen({ onNav }) {
   // Capped to the first rows on screen: warming every hero pulled ~35 MB per
   // visit; the list is date-sorted, so the top posters are the likely hovers.
   msEffect(() => {
+    if (!window.matchMedia("(hover: hover) and (pointer: fine)").matches) return;
     const conn = navigator.connection;
     if (conn && (conn.saveData || /(^|-)2g$/.test(conn.effectiveType || ""))) return;
     const urls = sorted.slice(0, 8).map((e) => e.heroImage).filter(Boolean);
@@ -708,8 +709,8 @@ const DEFAULT_ABOUT = {
 };
 function AboutScreen() {
   const about = (typeof ABOUT !== "undefined" && ABOUT) || DEFAULT_ABOUT;
-  const paragraphs = (Array.isArray(about.paragraphs) && about.paragraphs.length) ? about.paragraphs : DEFAULT_ABOUT.paragraphs;
-  const image = about.image || DEFAULT_ABOUT.image;
+  const paragraphs = (Array.isArray(about.paragraphs)) ? about.paragraphs : DEFAULT_ABOUT.paragraphs;
+  const image = about.image ?? DEFAULT_ABOUT.image;
   const team = (Array.isArray(about.team) ? about.team : []).filter((m) => m && m.name);
   return (
     <main className="inc-main">
@@ -719,7 +720,7 @@ function AboutScreen() {
         </header>
         <div className="inc-about__intro">
           <Prose paragraphs={paragraphs} />
-          <img className="inc-about__img" {...imageProps(image)} alt="Inside the Incubator gallery on Chiltern Street" loading="lazy" />
+          {image && <img className="inc-about__img" {...imageProps(image)} alt="Inside the Incubator gallery on Chiltern Street" loading="lazy" />}
         </div>
 
         {team.length > 0 && (
@@ -760,8 +761,8 @@ const DEFAULT_CONTACT = {
 // renders. Shared by the Contact page, footer and mobile menu.
 function resolveContact() {
   const c = (typeof CONTACT !== "undefined" && CONTACT) || {};
-  const pick = (v, d) => (v === undefined || v === null || v === "" ? d : v);
-  const arr = (v, d) => (Array.isArray(v) && v.length ? v : d);
+  const pick = (v, d) => (v === undefined || v === null ? d : v);
+  const arr = (v, d) => (Array.isArray(v) ? v : d);
   return {
     addressLines: arr(c.addressLines, DEFAULT_CONTACT.addressLines),
     hours: arr(c.hours, DEFAULT_CONTACT.hours),
@@ -804,7 +805,7 @@ function ContactScreen() {
 
         <div className="inc-contact__grid">
           <section>
-            <h3>Visit</h3>
+            {c.addressLines.length > 0 && <><h3>Visit</h3>
             <p>
               {/* The address itself links to Google Maps (#127) — no separate button. */}
               <a href={mapsSearch} target="_blank" rel="noopener">
@@ -812,42 +813,42 @@ function ContactScreen() {
                   <React.Fragment key={i}>{line}{i < c.addressLines.length - 1 ? <br/> : null}</React.Fragment>
                 ))}
               </a>
-            </p>
+            </p></>}
 
-            <h3>Hours</h3>
+            {c.hours.length > 0 && <><h3>Hours</h3>
             <p>
               {c.hours.map((line, i) => (
                 <React.Fragment key={i}>{line}{i < c.hours.length - 1 ? <br/> : null}</React.Fragment>
               ))}
-            </p>
+            </p></>}
 
-            <h3>Enquiries</h3>
-            <p>
+            {(c.enquiriesEmail || c.pressEmail || c.internshipText) && <h3>Enquiries</h3>}
+            {c.enquiriesEmail && <><p>
               For general enquiries, please reach out to:<br/>
               <a href={"mailto:" + c.enquiriesEmail}>{c.enquiriesEmail}</a>
-            </p>
-            <p>
+            </p></>}
+            {c.pressEmail && <><p>
               For press enquiries, please reach out to:<br/>
               <a href={"mailto:" + c.pressEmail}>{c.pressEmail}</a>
-            </p>
+            </p></>}
             {c.internshipText ? <p>{linkifyEmails(c.internshipText)}</p> : null}
 
-            <h3>Follow</h3>
+            {c.instagramUrl && <><h3>Follow</h3>
             <p>
               <a href={c.instagramUrl} target="_blank" rel="noopener">{c.instagramHandle}</a>
-            </p>
+            </p></>}
 
-            <h3>Mailing list</h3>
+            {c.mailingListUrl && <><h3>Mailing list</h3>
             <p>
               {/* A plain link, like every other link in this column — the green
                   centred button read as out of place here (#112). */}
               <a href={c.mailingListUrl} target="_blank" rel="noopener" onClick={e => openMailingList(e, c.mailingListUrl)}>
                 Subscribe
               </a>
-            </p>
+            </p></>}
           </section>
 
-          <section>
+          {c.mapQuery && <><section>
             <h3>Find us</h3>
             <iframe
               className="inc-map"
@@ -857,7 +858,7 @@ function ContactScreen() {
               referrerPolicy="no-referrer-when-downgrade"
             />
             {c.mapCaption ? <div className="inc-map__caption">{c.mapCaption}</div> : null}
-          </section>
+          </section></>}
         </div>
       </div>
     </main>

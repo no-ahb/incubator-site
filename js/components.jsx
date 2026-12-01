@@ -154,7 +154,7 @@ function Poster({ ex, size = "card" }) {
       <div className={"inc-poster inc-poster--" + size + " inc-poster--photo"}>
         <img
           className="inc-poster__img"
-          {...imageProps(ex.heroImage, size === "hero" ? "100vw" : undefined)}
+          {...imageProps(ex.heroImage, size === "hero" ? "100vw" : "(max-width: 720px) 50vw, 25vw")}
           alt={[ex.artist, ex.title].filter(Boolean).join(" — ") || "Exhibition"}
           // The hero is the largest thing above the fold: fetch it at once
           // rather than lazily, so the page doesn't sit on a blank block.
@@ -255,8 +255,9 @@ function HeroPoster({ ex, size = "hero" }) {
 function EnquireButton({ name }) {
   // Same admin-editable enquiries address as the Contact page and footer.
   const c = (typeof resolveContact === "function") ? resolveContact() : {};
+  if (!c.enquiriesEmail) return null;
   const href =
-    "mailto:" + (c.enquiriesEmail || "incubator.enquiries@gmail.com") +
+    "mailto:" + c.enquiriesEmail +
     "?subject=" + encodeURIComponent("Enquiry - " + name) +
     "&body=" + encodeURIComponent("I would like to enquire about available works by " + name + ".");
   return (
@@ -472,7 +473,7 @@ function Footer({ onNav }) {
         <div className="inc-footer__brand">
           <p>
             {(c.addressLines || []).map((line, i) => <React.Fragment key={i}>{line}<br/></React.Fragment>)}
-            <a href={mapsUrl} target="_blank" rel="noopener">View map</a>
+            {c.mapQuery && <a href={mapsUrl} target="_blank" rel="noopener">View map</a>}
           </p>
         </div>
         {/* The © sits in its own centre column so the address and contact
@@ -480,9 +481,9 @@ function Footer({ onNav }) {
         <div className="inc-footer__legal">&copy; {new Date().getFullYear()} Incubator</div>
         <div className="inc-footer__contact">
           <p>
-            <a href={"mailto:" + c.enquiriesEmail}>{c.enquiriesEmail}</a><br/>
-            <a href={c.instagramUrl} target="_blank" rel="noopener">{c.instagramHandle}</a><br/>
-            <a href={c.mailingListUrl} target="_blank" rel="noopener" onClick={e => openMailingList(e, c.mailingListUrl)}>Subscribe to mailing list</a>
+            {c.enquiriesEmail && <a href={"mailto:" + c.enquiriesEmail}>{c.enquiriesEmail}</a>}<br/>
+            {c.instagramUrl && <a href={c.instagramUrl} target="_blank" rel="noopener">{c.instagramHandle}</a>}<br/>
+            {c.mailingListUrl && <a href={c.mailingListUrl} target="_blank" rel="noopener" onClick={e => openMailingList(e, c.mailingListUrl)}>Subscribe to mailing list</a>}
           </p>
         </div>
       </div>

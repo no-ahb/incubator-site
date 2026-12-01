@@ -64,7 +64,7 @@ function corsHeaders(origin, allowed) {
 function json(data, status, headers) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json", ...headers },
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...headers },
   });
 }
 
@@ -226,7 +226,10 @@ async function readRepoJson(env, owner, repo, path) {
   if (res.status === 404) return { sha: null, json: null };
   if (!res.ok) throw new GitHubError(res.status, `read ${path}`);
   const data = await res.json();
-  return { sha: data.sha, json: JSON.parse(decodeBase64Utf8(data.content)) };
+  if (data.content && data.encoding !== "none") return { sha: data.sha, json: JSON.parse(decodeBase64Utf8(data.content)) };
+  const blob = await gh(env, `/repos/${owner}/${repo}/git/blobs/${data.sha}`);
+  if (!blob.ok) throw new GitHubError(blob.status, "read programme blob");
+  return { sha: data.sha, json: JSON.parse(decodeBase64Utf8((await blob.json()).content)) };
 }
 
 async function writeRepoJson(env, owner, repo, path, obj, sha, message) {
@@ -238,11 +241,52 @@ async function writeRepoJson(env, owner, repo, path, obj, sha, message) {
   });
 }
 
+// Publish the programme and staged image blobs as one fast-forward commit.
+async function writeWithImages(env, owner, repo, data, sha, message, images) {
+  const prefix = `/repos/${owner}/${repo}`;
+  const head = await gh(env, prefix + "/git/ref/heads/main");
+  if (!head.ok) return head;
+  const parent = (await head.json()).object.sha;
+  const atHead = await gh(env, prefix + "/contents/data/shows.json?ref=" + parent);
+  if (!atHead.ok) return atHead;
+  if ((await atHead.json()).sha !== sha) return new Response(null, {status:409});
+  const revision = await gh(env, prefix + "/git/commits/" + parent);
+  if (!revision.ok) return revision;
+  const tree = [{path:SHOWS_PATH, mode:"100644", type:"blob", content:JSON.stringify(data,null,2) + "\n"}];
+  for (const path of new Set(images)) {
+    const match = /^assets\/uploads\/([a-f0-9]{40})\.(?:jpg|png|webp|gif)$/.exec(path);
+    if (!match) return new Response(null, {status:400});
+    tree.push({path, mode:"100644", type:"blob", sha:match[1]});
+  }
+  const post = (path, body, method="POST") => gh(env, prefix + path, {method,body:JSON.stringify(body)});
+  const nextTree = await post("/git/trees", {base_tree:(await revision.json()).tree.sha,tree});
+  if (!nextTree.ok) return nextTree;
+  const commit = await post("/git/commits", {message,tree:(await nextTree.json()).sha,parents:[parent]});
+  if (!commit.ok) return commit;
+  const next = (await commit.json()).sha;
+  const update = await post("/git/refs/heads/main", {sha:next,force:false}, "PATCH");
+  if (update.status === 422) return new Response(null,{status:409});
+  return update.ok ? Response.json({commit:{sha:next}}) : update;
+}
+
+function equalField(a,b) { return JSON.stringify(a ?? null) === JSON.stringify(b ?? null); }
+function mergeEditedFields(base, current, desired) {
+  const merged = {...desired};
+  for (const field of new Set([...Object.keys(base), ...Object.keys(current), ...Object.keys(desired)])) {
+    if (equalField(base[field],current[field])) continue;
+    if (!equalField(base[field],desired[field]) && !equalField(current[field],desired[field])) {
+      return {status:409,error:"Another editor changed " + field + ". Your work is still here. Copy that field, reopen the latest version and resolve the difference."};
+    }
+    if (current[field] === undefined) delete merged[field]; else merged[field] = current[field];
+  }
+  return {merged};
+}
+
 // Read-modify-write a JSON file with a single retry on a concurrent-edit (409)
 // conflict. `mutate(data)` edits `data` in place and returns either
 // { message } (commit it) or { status, error } (abort with that response).
 // Returns { ok: true } or { status, error } for the caller to surface.
-async function commitJsonUpdate(env, owner, repo, path, mutate) {
+async function commitJsonUpdate(env, owner, repo, path, mutate, images = []) {
   for (let attempt = 0; attempt < 2; attempt++) {
     let sha, data;
     try {
@@ -257,9 +301,14 @@ async function commitJsonUpdate(env, owner, repo, path, mutate) {
     const outcome = mutate(data);
     if (outcome.error) return { status: outcome.status, error: outcome.error };
 
-    const res = await writeRepoJson(env, owner, repo, path, data, sha, outcome.message);
-    if (res.ok) return { ok: true };
-    if (res.status === 409 && attempt === 0) continue; // stale sha — reread and retry
+    if (outcome.replay) {
+      const commits = await gh(env, `/repos/${owner}/${repo}/commits?path=data/shows.json&per_page=1`);
+      return {ok:true, commit:commits.ok ? (await commits.json())[0]?.sha : null, data};
+    }
+    const res = images.length ? await writeWithImages(env, owner, repo, data, sha, outcome.message, images) :
+      await writeRepoJson(env, owner, repo, path, data, sha, outcome.message);
+    if (res.ok) return { ok:true, commit:(await res.json()).commit?.sha, data };
+    if (res.status === 409) { if (attempt === 0) continue; return {status:409,error:"The programme changed during the save. Retry to use the latest version."}; } // stale sha — reread and retry
     const detail = await res.text();
     console.error("commit failed:", res.status, detail);
     return { status: 502, error: githubFailureMessage(res.status) };
@@ -400,6 +449,15 @@ async function handleAdminUpload(request, env, cors) {
   if (body.error) return body.error;
   const payload = body.payload;
 
+  if (payload.stage === true) {
+    const parsed = parseDataUrl(payload.image);
+    if (!parsed || !EXT_FOR_MIME[parsed.mime] || parsed.base64.length * 0.75 > MAX_SCREENSHOT_BYTES) return json(BAD_IMAGE,400,cors);
+    const result = await gh(env, `/repos/${owner}/${repo}/git/blobs`, {method:"POST",body:JSON.stringify({content:parsed.base64,encoding:"base64"})});
+    if (!result.ok) return json({error:githubFailureMessage(result.status)},502,cors);
+    const sha = (await result.json()).sha;
+    if (!/^[0-9a-f]{40}$/.test(sha)) return json({error:"Image storage returned an invalid receipt."},502,cors);
+    return json({ok:true,path:"assets/uploads/" + sha + "." + EXT_FOR_MIME[parsed.mime]},200,cors);
+  }
   const showId = slugify(payload.showId) || "misc";
   const result = await uploadImageToRepo(env, owner, repo, payload.image, payload.name, `assets/shows/${showId}`);
   if (result.error) return json({ ok: false, error: result.error }, result.status, cors);
@@ -539,7 +597,12 @@ async function handleAdminSaveShow(request, env, cors) {
   if (body.error) return body.error;
   const payload = body.payload;
 
-  const show = normalizeShow(payload.show || {});
+  const input = payload.show || {};
+  const requestId = payload.requestId;
+  if (requestId !== undefined && !/^[0-9a-f-]{36}$/i.test(requestId)) return json({error:"Invalid draft ID."},400,cors);
+  if ([input.startISO,input.endISO].some(v=>v && (!/^\d{4}-\d{2}-\d{2}$/.test(v) || isNaN(Date.parse(v)) || new Date(v).toISOString().slice(0,10)!==v)) ||
+      (input.startISO && input.endISO && input.endISO < input.startISO)) return json({error:"Check the exhibition dates."},400,cors);
+  let show = normalizeShow(input);
   const isEdit = !!(payload.show && payload.show.id);
   const baseId = show.id;
   if (Object.prototype.hasOwnProperty.call(payload.show || {}, "press") &&
@@ -565,7 +628,11 @@ async function handleAdminSaveShow(request, env, cors) {
 
     // An omitted ID means create, even when the artist/title slug is already
     // used. Recalculate after a concurrent-write retry against the latest IDs.
+    show = normalizeShow(input);
     if (!isEdit) {
+      const prior = requestId && data.exhibitions.find(e=>e.adminCreateKey === requestId);
+      if (prior) { show = prior; return {replay:true}; }
+      if (requestId) show.adminCreateKey = requestId;
       const used = new Set([...data.exhibitions, ...(data.archive || [])].map((e) => e.id));
       show.id = baseId;
       for (let suffix = 2; used.has(show.id); suffix++) show.id = baseId + "-" + suffix;
@@ -573,6 +640,15 @@ async function handleAdminSaveShow(request, env, cors) {
     const idx = data.exhibitions.findIndex((e) => e.id === show.id);
     if (isEdit && idx < 0) return { status: 404, error: "This exhibition no longer exists. Reload the list before editing." };
     const prevArtistId = idx >= 0 ? data.exhibitions[idx].artistId : null;
+    if (idx >= 0 && payload.baseShow) {
+      const merged = mergeEditedFields(normalizeShow(payload.baseShow), normalizeShow(data.exhibitions[idx]), show);
+      if (merged.error) return merged;
+      show = merged.merged;
+      if (hasBioUpdate && Object.hasOwn(payload,"baseBio")) {
+        const current = data.artists.find(a=>a.id===show.artistId)?.bio;
+        if (!equalField(current,payload.baseBio) && !equalField(current,bio)) return {status:409,error:"The artist biography has changed. Reopen the latest version before applying your edit."};
+      }
+    }
     if (idx >= 0) {
       // Editing: always carry the prior hidden flag (the form never sets it).
       const merged = { ...data.exhibitions[idx], ...show };
@@ -602,15 +678,17 @@ async function handleAdminSaveShow(request, env, cors) {
     // rename), drop the now-orphaned artist record when no show references it —
     // otherwise a direct /artists/<id> URL would resolve to a dead page.
     if (prevArtistId && prevArtistId !== show.artistId &&
-        !data.exhibitions.some((e) => e.artistId === prevArtistId)) {
+        ![...data.exhibitions,...(data.archive || [])].some(e => e.artistId === prevArtistId ||
+          (e.groupArtists || []).some(name => slugify(name) === prevArtistId ||
+            name.trim().toLowerCase() === data.artists.find(a=>a.id===prevArtistId)?.name?.trim().toLowerCase()))) {
       data.artists = data.artists.filter((a) => a.id !== prevArtistId);
     }
 
     return { message: `Admin: save show "${show.title || show.artist}"` };
-  });
+  }, [show.heroImage,...show.installation].filter(path=>path?.startsWith("assets/uploads/")));
 
   if (result.error) return json({ ok: false, error: result.error }, result.status, cors);
-  return json({ ok: true, id: show.id, press: show.press || [], artistBio: savedBio }, 200, cors);
+  return json({ ok: true, commit:result.commit, site:result.data, id: show.id, press: show.press || [], artistBio: savedBio }, 200, cors);
 }
 
 /* ---------------------------------------------------------------------------
@@ -707,14 +785,25 @@ async function handleAdminSaveContent(request, env, cors) {
 
   const result = await commitJsonUpdate(env, owner, repo, SHOWS_PATH, (data) => {
     const sections = [];
-    if (hasAbout) { data.about = normalizeAbout(payload.about); sections.push("about"); }
-    if (hasContact) { data.contact = normalizeContact(payload.contact); sections.push("contact"); }
-    if (hasPress) { data.press = normalizePress(payload.press); sections.push("press"); }
+    for (const [name,normalize] of Object.entries({about:normalizeAbout,contact:normalizeContact,press:normalizePress})) {
+      if (!Object.hasOwn(payload,name)) continue;
+      const desired = normalize(payload[name]);
+      if (payload.base && Object.hasOwn(payload.base,name) && !equalField(payload.base[name],data[name])) {
+        if (name === "press") {
+          if (!equalField(desired,data[name])) return {status:409,error:"Gallery press changed while you were editing. Reopen the latest version to resolve your changes."};
+        } else {
+          const changes = mergeEditedFields(normalize(payload.base[name]), normalize(data[name]), desired);
+          if (changes.error) return changes;
+          Object.assign(desired,changes.merged);
+        }
+      }
+      data[name] = desired;
+      sections.push(name);
+    }
     return { message: `Admin: update ${sections.join(", ")}` };
-  });
-
-  if (result.error) return json({ ok: false, error: result.error }, result.status, cors);
-  return json({ ok: true }, 200, cors);
+  }, [payload.about?.image].filter(path=>typeof path === "string" && path.startsWith("assets/uploads/")));
+  if (result.error) return json({ok:false,error:result.error},result.status,cors);
+  return json({ok:true,commit:result.commit,site:result.data},200,cors);
 }
 
 // POST /admin/visibility — { id, hidden:boolean }.
@@ -741,7 +830,7 @@ async function handleAdminVisibility(request, env, cors) {
   });
 
   if (result.error) return json({ ok: false, error: result.error }, result.status, cors);
-  return json({ ok: true, id, hidden }, 200, cors);
+  return json({ ok:true, id, hidden, commit:result.commit, site:result.data }, 200, cors);
 }
 
 // POST /admin/create-issue — password-gated issue creation from the admin panel.
@@ -889,6 +978,27 @@ export default {
 
     try {
       // Admin routes (all password-gated inside their handlers).
+      if (path === "/version" && request.method === "GET") return json({contract:2},200,cors);
+      if (path === "/admin/content" && request.method === "GET") {
+        const gate = await adminGate(request,env,cors);
+        if (gate.error) return gate.error;
+        const stored = await readRepoJson(env,gate.owner,gate.repo,SHOWS_PATH);
+        return json({ok:true,site:stored.json},200,cors);
+      }
+      if (path === "/admin/publication" && request.method === "GET") {
+        const gate = await adminGate(request,env,cors);
+        if (gate.error) return gate.error;
+        const params = new URL(request.url).searchParams;
+        const saved = params.get("saved"), live = params.get("live");
+        if (![saved,live].every(v=>/^[a-f0-9]{40}$/.test(v))) return json({error:"Invalid revision."},400,cors);
+        const prefix = `/repos/${gate.owner}/${gate.repo}`;
+        const compared = await gh(env,prefix + "/compare/" + saved + "..." + live + "?per_page=1");
+        if (compared.ok && ["ahead","identical"].includes((await compared.json()).status)) return json({state:"Live"},200,cors);
+        const runs = await gh(env,prefix + "/actions/workflows/pages.yml/runs?head_sha=" + saved + "&per_page=1");
+        const run = runs.ok && (await runs.json()).workflow_runs?.[0];
+        const state = run && ["failure","timed_out","action_required"].includes(run.conclusion) ? "Publish failed" : compared.ok ? "Publishing" : "Status unavailable";
+        return json({state},200,cors);
+      }
       if (path === "/admin/login" && request.method === "POST") return await handleAdminLogin(request, env, cors);
       if (path === "/admin/health" && request.method === "GET") return await handleAdminHealth(request, env, cors);
       if (path === "/admin/upload" && request.method === "POST") return await handleAdminUpload(request, env, cors);

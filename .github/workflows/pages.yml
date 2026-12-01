@@ -29,6 +29,13 @@ jobs:
           restore-keys: images-v1-${{ runner.os }}-
       - run: npm run build
       - run: npm test
+      - name: Exercise staff publishing in hosted Chrome
+        env:
+          NODE_PATH: ${{ runner.temp }}/browser-check/node_modules
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser-check" --no-audit --no-fund --ignore-scripts playwright-core@1.65.1 axe-core@4.14.1
+          export CHROME_BIN="$(command -v google-chrome)"
+          node tests/staff-browser.cjs
       - uses: actions/upload-pages-artifact@v4
         with:
           path: _site

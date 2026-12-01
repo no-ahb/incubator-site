@@ -23,13 +23,7 @@ test('staff can create a show and reopen it while Pages still serves the previou
     window.sessionStorage.setItem('inc_admin_pw', worker.env.ADMIN_PASSWORD);
     window.fetch = async (url, options) => {
       const target = new URL(url, window.location.href);
-      if (target.origin === 'https://api.github.com') {
-        assert.equal(target.pathname, '/repos/no-ahb/incubator-site/contents/data/shows.json');
-        assert.equal(target.searchParams.get('ref'), 'main');
-        assert.equal(options.credentials, 'omit');
-        assert.equal(new Headers(options.headers).has('X-Admin-Password'), false);
-        return failRead ? new Response(null, { status: 503 }) : Response.json(worker.data);
-      }
+      if (target.pathname === '/admin/content' && failRead) return new Response(null, {status:503});
       assert.equal(target.origin, 'https://incubator-report-issue.noahberrie7.workers.dev');
       return worker.fetch(new Request(target, {
         ...options, headers: { ...options.headers, Origin: worker.env.ALLOWED_ORIGINS },
