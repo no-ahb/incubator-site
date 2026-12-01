@@ -49,6 +49,22 @@ async function measure(browser,slug,mobile,trial,saveData=false) {
 async function run(){
   const browser=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true});
   try {
+    for (const host of [origin,'https://incubator-site.pages.dev']) {
+      const c=await browser.newContext(), page=await c.newPage(), trackers=new Set(), external=new Set();
+      page.on('request', req => {
+        const url=new URL(req.url());
+        if (url.protocol !== 'https:') return;
+        if (url.hostname !== new URL(host).hostname) external.add(url.hostname);
+        if (/(^|\.)(google-analytics\.com|googletagmanager\.com|analytics\.google\.com|cloudflareinsights\.com|plausible\.io|clarity\.ms|connect\.facebook\.net)$/.test(url.hostname) || /\/(g\/collect|gtag\/js|gtm\.js)(\?|$)/.test(url.pathname)) trackers.add(url.hostname);
+      });
+      await page.goto(host + '/', {waitUntil:'load'});
+      for (const path of ['/exhibitions/','/contact/']) {
+        await page.goto(host + path,{waitUntil:'load'});
+        await page.waitForTimeout(1000);
+      }
+      record('integrations',{host,externalHosts:[...external].sort(),analyticsHosts:[...trackers].sort()});
+      await c.close();
+    }
     for(let trial=1;trial<=3;trial++) {
       for(const route of ['/','/exhibitions/','/exhibitions/angels-exist/']) await measure(browser,route,true,trial);
     }
