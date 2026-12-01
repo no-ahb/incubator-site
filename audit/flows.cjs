@@ -105,7 +105,7 @@ async function run(){
       const saved=site.exhibitions.find(s=>s.artist==='Audit Artist');record('overlap',{title:saved.title,opening:saved.openingNote});await second.close();
     });
     await check('Clear dates and inspect saved display text',async()=>{
-      await tab('Shows');await p.locator('.inc-admin__row').filter({hasText:'Autumn revised'}).getByText('Edit',{exact:true}).click();
+      await p.reload();await ready();await p.locator('.inc-admin__row').filter({hasText:'Autumn revised'}).getByText('Edit',{exact:true}).click();
       await p.getByLabel('Start date').fill('');await p.getByLabel('End date').fill('');await button('Save changes').click();await ready();
       const saved=site.exhibitions.find(s=>s.artist==='Audit Artist'); record('cleared-dates',{start:saved.startISO,end:saved.endISO,label:saved.dates});
     });
@@ -134,7 +134,7 @@ async function run(){
     await check('Mobile menu navigation, archive search and exhibition detail',async()=>{
       await p.goto(base+'/');await button('Menu').click();await p.locator('.inc-overlay').getByRole('link',{name:'Exhibitions',exact:true}).click();await p.getByLabel('Search exhibitions').fill('Angels Exist');await p.getByRole('link',{name:/Angels Exist/}).first().click();await p.getByRole('heading',{name:'Angels Exist',exact:true}).waitFor();await p.goBack();assert.equal(await p.getByLabel('Search exhibitions').inputValue(),'Angels Exist');
     });
-    record('runtime',{errors:runtimeErrors});record('summary',{results});
+    record('runtime',{errors:runtimeErrors});record('summary',{results});if(results.some(([,status])=>status==='failure'))process.exitCode=1;
   }finally{await browser.close();server.kill();}
 }
 run().catch(e=>{console.error(e);process.exitCode=1});
