@@ -16,7 +16,7 @@ See [BUILD.md](BUILD.md) for local preview, clean URLs, the build workflow and r
 
 ## Cloudflare Pages staging and domain cutover
 
-The connected gallery project is at https://incubator-site.pages.dev. It builds main and branch previews. Confirm the revision in `/build-info.json` on both origins before changing DNS. For the existing external OVH zone, connect the www custom domain in Pages and update only its CNAME. Preserve mail records and the apex redirect.
+The connected gallery project is at https://incubator-site.pages.dev. It builds main and branch previews. Confirm the revision in `/build-info.json` on both origins before changing DNS. For the existing external OVH zone, connect the www custom domain in Pages and update only its CNAME. Preserve mail records and the apex redirect. The existing London midnight job also queues a Cloudflare main build when its programme is from a previous day. Its build-only deploy hook is held in the main-only GitHub environment as `GALLERY_PAGES_REFRESH_HOOK`.
 
 Move the site's hosting from GitHub Pages to **Cloudflare Pages**, keep the
 code on GitHub as a **private** repo. Cloudflare Pages deploys from private

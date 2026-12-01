@@ -5,6 +5,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      refresh_pages:
+        description: Request a fresh Cloudflare production build
+        type: boolean
+        default: false
       compare_live:
         description: Compare public text, layout and screenshots with the live site
         type: boolean
@@ -88,6 +92,19 @@ jobs:
             sleep 5
           done
           exit 1
+      - name: Refresh exhibition dates on Cloudflare Pages
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.refresh_pages)
+        env:
+          GALLERY_PAGES_REFRESH_HOOK: ${{ secrets.GALLERY_PAGES_REFRESH_HOOK }}
+          FORCE_REFRESH: ${{ github.event_name == 'workflow_dispatch' && inputs.refresh_pages }}
+          TZ: Europe/London
+        run: |
+          built="$(curl -fsS --retry 2 --max-time 20 https://incubator-site.pages.dev/build-info.json | jq -er .builtAt)"
+          if [[ "$FORCE_REFRESH" != true && "$(date --date="$built" +%F)" == "$(date +%F)" ]]; then
+            echo "Cloudflare has already built today's programme."
+            exit 0
+          fi
+          curl --fail --silent --show-error --max-time 30 --request POST --output /dev/null "$GALLERY_PAGES_REFRESH_HOOK"
   deploy:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: [build, worker]
