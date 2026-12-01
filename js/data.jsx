@@ -17,8 +17,7 @@ let EXHIBITION_ARCHIVE = [];
 let ABOUT = null;
 let CONTACT = null;
 
-// Full parsed payload INCLUDING hidden shows. Public arrays above are filtered;
-// the admin screen reads this to manage everything.
+// Published content for the public routes. The staff editor loads its own saved copy.
 let SITE_DATA = null;
 
 const DATA_URL = "/data/shows.json";
@@ -52,25 +51,12 @@ function setSiteData(data) {
 }
 
 async function loadSiteData() {
-  // no-cache (not no-store): always revalidates, so an admin still sees their
-  // edit immediately after the Pages redeploy — but an unchanged file answers
-  // with a 304 instead of re-downloading ~250 KB on every page load.
+  // Revalidate the published file when the embedded boot data is unavailable.
   const res = await fetch(DATA_URL, { cache: "no-cache" });
   if (!res.ok) throw new Error(`Failed to load site data (${res.status})`);
   const data = await res.json();
   setSiteData(data);
   return data;
-}
-
-// After the admin page saves something, apply the same change to the loaded
-// copy (`mutate(data)` edits it in place) and re-derive everything from it, so
-// the admin forms and the public screens show what was just saved without a
-// reload. Returns the patched data.
-function patchSiteData(mutate) {
-  if (!SITE_DATA) return null;
-  mutate(SITE_DATA);
-  setSiteData(SITE_DATA);
-  return SITE_DATA;
 }
 
 Object.assign(window, {
@@ -81,8 +67,6 @@ Object.assign(window, {
   ABOUT,
   CONTACT,
   loadSiteData,
-  patchSiteData,
-  getSiteData: () => SITE_DATA,
 });
 
 if (window.__SITE_DATA__) setSiteData(window.__SITE_DATA__);

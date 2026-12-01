@@ -13,8 +13,17 @@ test('every public URL has meaningful HTML, unique metadata, valid local links a
     const dom = new JSDOM(fs.readFileSync(path.join(root,route,'index.html'),'utf8'));
     const doc = dom.window.document;
     assert.ok(doc.querySelector('main'),route);
-    assert.ok(doc.querySelector('h1'),route);
-    assert.ok(doc.querySelector('main').textContent.trim(),route);
+    const heading = doc.querySelector('main h1')?.textContent.trim();
+    assert.ok(heading,route);
+    const [section, id] = route.split('/').filter(Boolean);
+    if (id && section === 'exhibitions') {
+      const ex = [...data.exhibitions, ...data.archive].find(show => show.id === id);
+      assert.ok(heading.includes(ex.title || ex.artist), route + ': missing exhibition heading');
+      if (ex.dates) assert.equal(doc.querySelector('.inc-detail__head .inc-meta').textContent, ex.dates, route);
+    }
+    if (id && section === 'artists') {
+      assert.equal(heading, data.artists.find(artist => artist.id === id).name, route);
+    }
     assert.equal(doc.querySelector('link[rel=canonical]').href,'https://www.incubatorart.com' + pagePath(route));
     assert.equal(doc.title,pageMetadata(route,data).title);
     assert.equal(doc.querySelector('meta[name=robots]').content,'index, follow');
