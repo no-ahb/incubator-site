@@ -176,7 +176,7 @@ function updateMetadata(route) {
 function App() {
   const [route, setRoute] = appState(getRoute());
   const [menuOpen, setMenuOpen] = appState(false);
-  const [dataState, setDataState] = appState(SITE_DATA && getRoute() !== "/admin" ? "ready" : "loading"); // loading | ready | error
+  const [dataState, setDataState] = appState(SITE_DATA ? "ready" : "loading"); // loading | ready | error
   const [, refreshDate] = appState(0);
 
   const loadData = () => {
@@ -197,7 +197,7 @@ function App() {
   };
 
   appEffect(() => {
-    if (!SITE_DATA || getRoute() === "/admin") loadData();
+    if (!SITE_DATA) loadData();
     // The first client render uses the build date to match the static HTML.
     // Immediately refresh and keep date-based statuses correct across midnight.
     delete window.__RENDER_DATE__;
@@ -205,9 +205,6 @@ function App() {
     const timer = setInterval(() => refreshDate(n => n + 1), 60000);
     return () => clearInterval(timer);
   }, []);
-  appEffect(() => {
-    if (route === "/admin" && dataState === "ready") loadData();
-  }, [route]);
 
   appEffect(() => {
     const onRoute = () => {

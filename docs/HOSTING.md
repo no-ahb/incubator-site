@@ -102,6 +102,8 @@ long as the records are copied over.
 
 ### 5. Make the repo private (2 min)
 
+The staff editor reads the latest saved programme through the public GitHub Contents API. Before making the repository private, move that read into the password-protected Worker using its repository token.
+
 GitHub → repo → **Settings → General → Danger Zone → Change visibility →
 Private**. Then:
 

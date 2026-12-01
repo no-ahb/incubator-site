@@ -13,8 +13,17 @@ test('every public URL has meaningful HTML, unique metadata, valid local links a
     const dom = new JSDOM(fs.readFileSync(path.join(root,route,'index.html'),'utf8'));
     const doc = dom.window.document;
     assert.ok(doc.querySelector('main'),route);
-    assert.ok(doc.querySelector('h1'),route);
-    assert.ok(doc.querySelector('main').textContent.length > 50,route);
+    const heading = doc.querySelector('main h1')?.textContent.trim();
+    assert.ok(heading,route);
+    const [section, id] = route.split('/').filter(Boolean);
+    if (id && section === 'exhibitions') {
+      const ex = [...data.exhibitions, ...data.archive].find(show => show.id === id);
+      assert.ok(heading.includes(ex.title || ex.artist), route + ': missing exhibition heading');
+      if (ex.dates) assert.equal(doc.querySelector('.inc-detail__head .inc-meta').textContent, ex.dates, route);
+    }
+    if (id && section === 'artists') {
+      assert.equal(heading, data.artists.find(artist => artist.id === id).name, route);
+    }
     assert.equal(doc.querySelector('link[rel=canonical]').href,'https://www.incubatorart.com' + pagePath(route));
     assert.equal(doc.title,pageMetadata(route,data).title);
     assert.equal(doc.querySelector('meta[name=robots]').content,'index, follow');
@@ -48,13 +57,21 @@ test('hidden exhibitions and artists without public exhibitions are excluded', (
   assert.equal(pageMetadata('/exhibitions/hidden',fixture).noindex,true);
   assert.equal(pageMetadata('/artists/a',fixture).noindex,true);
 });
-test('exhibition schema preserves actual dates and unique artist/exhibition identities', () => {
-  const ex = data.exhibitions.find(e => e.id === 'amelia-cross');
-  const event = pageMetadata('/exhibitions/amelia-cross',data).jsonld['@graph'][1];
-  assert.equal(event.startDate,ex.startISO);
-  assert.equal(event.endDate,ex.endISO);
-  assert.equal(event['@type'],'ExhibitionEvent');
-  assert.equal(pageMetadata('/artists/amelia-cross',data).jsonld['@graph'][1]['@type'],'Person');
+test('exhibition and artist schema describe each published record at its own URL', () => {
+  for (const ex of [...data.exhibitions, ...data.archive].filter(e => !e.hidden)) {
+    const route = '/exhibitions/' + ex.id;
+    const event = pageMetadata(route,data).jsonld['@graph'][1];
+    assert.equal(event.startDate,ex.startISO || undefined,route);
+    assert.equal(event.endDate,ex.endISO || undefined,route);
+    assert.equal(event['@type'],'ExhibitionEvent',route);
+    assert.equal(event['@id'],event.url + '#exhibition',route);
+  }
+  for (const artist of publicArtists(data)) {
+    const route = '/artists/' + artist.id;
+    const person = pageMetadata(route,data).jsonld['@graph'][1];
+    assert.equal(person['@type'],'Person',route);
+    assert.equal(person['@id'],person.url + '#artist',route);
+  }
 });
 test('unapproved directory and visitor information stay local; footer signup is direct', () => {
   const dom = new JSDOM(fs.readFileSync(path.join(root,'index.html'),'utf8'));
@@ -64,6 +81,10 @@ test('unapproved directory and visitor information stay local; footer signup is 
   assert.equal(doc.querySelector('.prototype-visit'),null);
   assert.equal(fs.existsSync(path.join(root,'prototypes')),false);
   const subscribe = [...doc.querySelectorAll('footer a')].find(a => a.textContent === 'Subscribe to mailing list');
-  assert.equal(subscribe.href,data.contact.mailingListUrl);
+  const contact = new JSDOM(fs.readFileSync(path.join(root,'contact/index.html'),'utf8'));
+  const contactSignup = [...contact.window.document.querySelectorAll('main a')].find(a => a.textContent.trim() === 'Subscribe');
+  assert.equal(subscribe.href,contactSignup.href);
+  if (data.contact?.mailingListUrl) assert.equal(subscribe.href,data.contact.mailingListUrl);
+  contact.window.close();
   dom.window.close();
 });

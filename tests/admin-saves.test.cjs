@@ -1,7 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { workerHarness, read } = require('./helpers.cjs');
-const initial = JSON.parse(read('data/shows.json'));
+const { workerHarness, galleryFixture: initial } = require('./helpers.cjs');
 
 test('creating repeated untitled solo shows never overwrites an existing exhibition or biography', async () => {
   const h = workerHarness();

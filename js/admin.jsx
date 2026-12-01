@@ -323,7 +323,7 @@ function RichTextEditor({ value, onChange, roles, ariaLabel }) {
 }
 
 /* ---------- SHOW FORM (add / edit) ---------------------------------------- */
-function AdminShowForm({ pw, existing, onSaved, onCancel }) {
+function AdminShowForm({ pw, existing, artists, onSaved, onCancel }) {
   const init = existing || {};
   const [isGroup, setIsGroup] = adState(!!init.isGroup);
   const [artist, setArtist] = adState(init.artist || "");
@@ -342,8 +342,7 @@ function AdminShowForm({ pw, existing, onSaved, onCancel }) {
   const [artistBio, setArtistBio] = adState(() => {
     if (init.isGroup) return "";
     const aid = init.artistId || slug(init.artist || "");
-    const data = (window.getSiteData && window.getSiteData()) || {};
-    const a = (data.artists || []).find((x) => x.id === aid);
+    const a = artists.find((x) => x.id === aid);
     return a && a.bio ? window.RichText.fromProse(a.bio) : "";
   });
   const [bioEdited, setBioEdited] = adState(false);
@@ -433,11 +432,11 @@ function AdminShowForm({ pw, existing, onSaved, onCancel }) {
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || "Save failed.");
 
-      if (!Array.isArray(data.press)) throw new Error("The server needs an update to save exhibition press. Your other changes were saved; keep this form open and ask the site administrator to deploy the updated Worker, then save again.");
-      show.press = data.press;
-
-      onSaved({ ...show, id: data.id, artistId: isGroup ? null : slug(showArtist) },
-        "artistBio" in data ? data.artistBio : (bioEdited ? artistBio : undefined));
+      // A legacy Worker may omit press in its response after committing the
+      // show. Retrying this form would create a second exhibition.
+      onSaved(!Array.isArray(data.press) && articles.length
+        ? "The show was saved. Check its press links in Edit before making further changes."
+        : "Show saved. It will appear on the public site after publishing finishes.");
     } catch (err) {
       setError(err.message || "Save failed.");
       setBusy(false);
@@ -674,14 +673,10 @@ async function adUploadContentImage(pw, entry, dir) {
   return data.path;
 }
 
-function adSiteData() {
-  return (window.getSiteData && window.getSiteData()) || {};
-}
-
 /* ABOUT --------------------------------------------------------------------- */
-function AdminAboutForm({ pw, onSaved }) {
+function AdminAboutForm({ pw, site, onSaved }) {
   const fallback = (typeof DEFAULT_ABOUT !== "undefined" && DEFAULT_ABOUT) || { paragraphs: [], image: "", team: [] };
-  const init = adSiteData().about || fallback;
+  const init = site.about || fallback;
   const [paragraphs, setParagraphs] = adState(Array.isArray(init.paragraphs) ? init.paragraphs.join("\n\n") : "");
   const [image, setImage] = adState(init.image ? [{ key: "about", path: init.image }] : []);
   const [team, setTeam] = adState(Array.isArray(init.team) && init.team.length ? init.team.map((m) => ({ ...m })) : [{ name: "", role: "" }]);
@@ -711,8 +706,6 @@ function AdminAboutForm({ pw, onSaved }) {
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || "Save failed.");
-      window.patchSiteData((d) => { d.about = about; });
-      setImage(imagePath ? [{ key: "about", path: imagePath }] : []);
       onSaved();
     } catch (err) {
       setError(err.message || "Save failed.");
@@ -749,9 +742,9 @@ function AdminAboutForm({ pw, onSaved }) {
 }
 
 /* CONTACT ------------------------------------------------------------------- */
-function AdminContactForm({ pw, onSaved }) {
+function AdminContactForm({ pw, site, onSaved }) {
   const fallback = (typeof DEFAULT_CONTACT !== "undefined" && DEFAULT_CONTACT) || {};
-  const init = { ...fallback, ...(adSiteData().contact || {}) };
+  const init = { ...fallback, ...(site.contact || {}) };
   const [f, setF] = adState({
     addressLines: (init.addressLines || []).join("\n"),
     hours: (init.hours || []).join("\n"),
@@ -786,8 +779,6 @@ function AdminContactForm({ pw, onSaved }) {
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || "Save failed.");
-      window.patchSiteData((d) => { d.contact = contact; });
-      setF((prev) => ({ ...prev, instagramUrl: contact.instagramUrl, mailingListUrl: contact.mailingListUrl }));
       onSaved();
     } catch (err) {
       setError(err.message || "Save failed.");
@@ -828,8 +819,8 @@ function AdminContactForm({ pw, onSaved }) {
 }
 
 /* PRESS --------------------------------------------------------------------- */
-function AdminPressForm({ pw, onSaved }) {
-  const init = Array.isArray(adSiteData().press) ? adSiteData().press : [];
+function AdminPressForm({ pw, site, onSaved }) {
+  const init = Array.isArray(site.press) ? site.press : [];
   const [groups, setGroups] = adState(
     init.length
       ? init.map((g) => ({ year: String(g.year || ""), items: (g.items || []).map((it) => ({ pub: it.pub || "", title: it.title || "", href: it.href || "" })) }))
@@ -874,8 +865,6 @@ function AdminPressForm({ pw, onSaved }) {
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || "Save failed.");
-      window.patchSiteData((d) => { d.press = press; });
-      setGroups(press.map((g) => ({ year: String(g.year), items: g.items.map((it) => ({ ...it })) })));
       onSaved();
     } catch (err) {
       setError(err.message || "Save failed.");
@@ -916,16 +905,9 @@ function AdminPressForm({ pw, onSaved }) {
 
 /* ---------- SCREEN -------------------------------------------------------- */
 function AdminScreen() {
-  const [pw, setPw] = adState(sessionStorage.getItem(ADMIN_PW_KEY) || "");
+  const [pw, setPw] = adState("");
+  adEffect(() => { setPw(sessionStorage.getItem(ADMIN_PW_KEY) || ""); }, []);
   const authed = !!pw; // signed in iff we hold a password
-  const [tab, setTab] = adState("shows"); // shows | form | issues
-  const [editing, setEditing] = adState(null); // show being edited, or null = new
-  const [shows, setShows] = adState(() => {
-    const d = (window.getSiteData && window.getSiteData()) || {};
-    return Array.isArray(d.exhibitions) ? d.exhibitions.slice() : [];
-  });
-  const [flash, setFlash] = adState("");
-
   if (!ADMIN_ENDPOINT) {
     return (
       <main className="inc-main"><div className="container inc-admin">
@@ -949,44 +931,60 @@ function AdminScreen() {
     setPw("");
   }
 
+  return <AdminWorkspace pw={pw} signOut={signOut} />;
+}
+
+function AdminWorkspace({ pw, signOut }) {
+  const [tab, setTab] = adState("shows");
+  const [editing, setEditing] = adState(null);
+  const [site, setSite] = adState(null);
+  const [loadError, setLoadError] = adState("");
+  const [revision, setRevision] = adState(0);
+  const [flash, setFlash] = adState("");
+
+  adEffect(() => {
+    const controller = new AbortController();
+    async function loadSavedContent() {
+      // The Worker commits to main. Pages can still be serving an older
+      // build. Read the public source without forwarding the staff password.
+      const res = await fetch("https://api.github.com/repos/no-ahb/incubator-site/contents/data/shows.json?ref=main", {
+        headers: { Accept: "application/vnd.github.raw+json" },
+        credentials: "omit", cache: "no-store", signal: controller.signal,
+      });
+      if (!res.ok) throw new Error("GitHub returned " + res.status + ".");
+      const saved = await res.json();
+      if (!Array.isArray(saved.exhibitions) || !Array.isArray(saved.artists)) throw new Error("Unexpected content format.");
+      if (!controller.signal.aborted) setSite(saved);
+    }
+    loadSavedContent().catch(err => {
+      if (!controller.signal.aborted) setLoadError("Could not load the latest saved content. " + err.message);
+    });
+    return () => controller.abort();
+  }, [revision]);
+
+  function refresh() {
+    setSite(null);
+    setLoadError("");
+    setRevision(n => n + 1);
+  }
+
   function startAdd() { setEditing(null); setTab("form"); }
   function startEdit(show) { setEditing(show); setTab("form"); }
 
-  // Mirror the Worker's save into the loaded site data (show upsert + artist
-  // bio upsert), then show the list from that single source. Without the bio
-  // part, a second edit of the same show would send the old bio back and
-  // overwrite the one just saved.
-  function afterSave(saved, artistBio) {
-    const d = window.patchSiteData((d) => {
-      d.exhibitions = Array.isArray(d.exhibitions) ? d.exhibitions : [];
-      const idx = d.exhibitions.findIndex((s) => s.id === saved.id);
-      if (idx >= 0) d.exhibitions[idx] = { ...d.exhibitions[idx], ...saved };
-      else d.exhibitions.unshift(saved);
-      if (!saved.isGroup && saved.artistId) {
-        d.artists = Array.isArray(d.artists) ? d.artists : [];
-        const a = d.artists.find((x) => x.id === saved.artistId);
-        const hasBio = !!(artistBio && artistBio.length);
-        if (a) { if (artistBio !== undefined) a.bio = artistBio; if (!a.name) a.name = saved.artist; }
-        else d.artists.push({ id: saved.artistId, name: saved.artist, bio: hasBio ? artistBio : [] });
-      }
-    });
-    if (d) setShows(d.exhibitions.slice());
-    setTab("shows");
+  function afterSave(message) {
     setEditing(null);
-    setFlash("Saved. The live site updates after a successful rebuild, usually within a few minutes.");
+    setTab("shows");
+    setFlash(message);
+    refresh();
   }
 
   function afterToggle(id, hidden) {
-    const d = window.patchSiteData((d) => {
-      const s = (d.exhibitions || []).find((e) => e.id === id);
-      if (s) { if (hidden) s.hidden = true; else delete s.hidden; }
-    });
-    if (d) setShows(d.exhibitions.slice());
-    setFlash((hidden ? "Hidden" : "Unhidden") + ". Live after the next successful rebuild.");
+    afterSave((hidden ? "Hidden" : "Unhidden") + ". The public site updates when publishing finishes.");
   }
 
   function afterContentSave() {
-    setFlash("Saved. The live site updates after a successful rebuild, usually within a few minutes.");
+    setFlash("Saved. The public site updates when publishing finishes.");
+    refresh();
   }
 
   return (
@@ -997,40 +995,43 @@ function AdminScreen() {
           <button type="button" className="inc-admin__btn-ghost" onClick={signOut}>Sign out</button>
         </header>
 
+        <AdminHealth pw={pw} />
+        {flash && <p className="inc-admin__flash" role="status">{flash} <a href="https://github.com/no-ahb/incubator-site/actions/workflows/pages.yml?query=branch%3Amain" target="_blank" rel="noopener">Publishing status</a></p>}
+        {loadError ? <p role="alert">{loadError} <button type="button" onClick={refresh}>Retry loading</button></p>
+          : !site && <p role="status">Loading saved content…</p>}
+
         <nav className="inc-admin__tabs" aria-label="Admin sections">
-          <button className={tab === "shows" ? "is-active" : ""} onClick={() => { setTab("shows"); setEditing(null); }}>Shows</button>
-          <button className={tab === "form" ? "is-active" : ""} onClick={startAdd}>{editing ? "Edit show" : "Add show"}</button>
-          <button className={tab === "about" ? "is-active" : ""} onClick={() => { setTab("about"); setEditing(null); }}>About</button>
-          <button className={tab === "contact" ? "is-active" : ""} onClick={() => { setTab("contact"); setEditing(null); }}>Contact</button>
-          <button className={tab === "press" ? "is-active" : ""} onClick={() => { setTab("press"); setEditing(null); }}>Press</button>
+          <button disabled={!site} className={tab === "shows" ? "is-active" : ""} onClick={() => { setTab("shows"); setEditing(null); }}>Shows</button>
+          <button disabled={!site} className={tab === "form" ? "is-active" : ""} onClick={() => { if (tab !== "form") startAdd(); }}>{editing ? "Edit show" : "Add show"}</button>
+          <button disabled={!site} className={tab === "about" ? "is-active" : ""} onClick={() => { setTab("about"); setEditing(null); }}>About</button>
+          <button disabled={!site} className={tab === "contact" ? "is-active" : ""} onClick={() => { setTab("contact"); setEditing(null); }}>Contact</button>
+          <button disabled={!site} className={tab === "press" ? "is-active" : ""} onClick={() => { setTab("press"); setEditing(null); }}>Press</button>
           <button className={tab === "issues" ? "is-active" : ""} onClick={() => setTab("issues")}>Issues</button>
         </nav>
 
-        <AdminHealth pw={pw} />
-        {flash ? <p className="inc-admin__flash">{flash}</p> : null}
-
-        {tab === "shows" && (
+        {site && tab === "shows" && (
           <>
             <div className="inc-admin__bar">
               <button type="button" className="inc-report__btn" onClick={startAdd}>+ Add show</button>
             </div>
-            <AdminShows pw={pw} shows={shows} onEdit={startEdit} onToggle={afterToggle} />
+            <AdminShows pw={pw} shows={site.exhibitions} onEdit={startEdit} onToggle={afterToggle} />
           </>
         )}
 
-        {tab === "form" && (
+        {site && tab === "form" && (
           <AdminShowForm
             key={editing ? editing.id : "new"}
             pw={pw}
             existing={editing}
+            artists={site.artists}
             onSaved={afterSave}
             onCancel={() => { setTab("shows"); setEditing(null); }}
           />
         )}
 
-        {tab === "about" && <AdminAboutForm pw={pw} onSaved={afterContentSave} />}
-        {tab === "contact" && <AdminContactForm pw={pw} onSaved={afterContentSave} />}
-        {tab === "press" && <AdminPressForm pw={pw} onSaved={afterContentSave} />}
+        {site && tab === "about" && <AdminAboutForm pw={pw} site={site} onSaved={afterContentSave} />}
+        {site && tab === "contact" && <AdminContactForm pw={pw} site={site} onSaved={afterContentSave} />}
+        {site && tab === "press" && <AdminPressForm pw={pw} site={site} onSaved={afterContentSave} />}
 
         {tab === "issues" && <AdminIssues pw={pw} />}
       </div>

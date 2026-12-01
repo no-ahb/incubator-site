@@ -4,9 +4,26 @@ const vm = require('node:vm');
 const root = path.resolve(__dirname, '..');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 
+// Editors can change every field in the live programme. Behavioural tests use
+// a fixed programme, while static-site tests check the actual publication.
+const galleryFixture = {
+  exhibitions: [
+    {
+      id: 'amelia-cross', artistId: 'amelia-cross', artist: 'Amelia Cross', title: 'First show',
+      startISO: '2026-09-10', endISO: '2026-09-26', heroImage: 'assets/first.jpg',
+      press: [{ title: 'Review', href: 'https://example.com/review' }, { title: 'Interview', href: 'https://example.com/interview' }],
+    },
+    { id: 'kirubel-mandefro', artistId: 'kirubel-mandefro', artist: 'Kirubel Mandefro', startISO: '2026-10-08', endISO: '2026-11-01' },
+    { id: 'valentina-attolini', artistId: 'valentina-attolini', artist: 'Valentina Attolini', startISO: '2026-11-05', endISO: '2026-11-29' },
+  ],
+  artists: [{ id: 'amelia-cross', name: 'Amelia Cross', bio: '<p>Biography.</p>' }],
+  archive: [],
+  press: [{ year: 2026, items: [{ title: 'Gallery press', href: 'https://example.com/gallery' }] }],
+};
+
 // The production Worker runs unchanged apart from its Cloudflare-only import.
 // Its GitHub fetches use an in-memory repository: tests cannot write to GitHub.
-function workerHarness(initial = JSON.parse(read('data/shows.json')), { conflictOnce } = {}) {
+function workerHarness(initial = galleryFixture, { conflictOnce } = {}) {
   let data = structuredClone(initial), writes = 0;
   const context = vm.createContext({
     Request, Response, Headers, URL, TextEncoder, TextDecoder, atob, btoa, console,
@@ -37,4 +54,4 @@ function workerHarness(initial = JSON.parse(read('data/shows.json')), { conflict
     }), env),
   };
 }
-module.exports = { root, read, workerHarness };
+module.exports = { root, read, workerHarness, galleryFixture };
