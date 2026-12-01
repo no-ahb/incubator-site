@@ -1,6 +1,31 @@
 {
   "exhibitions": [
     {
+      "id": "angels-exist-4",
+      "artistId": null,
+      "artist": "Angels Exist",
+      "title": "Angels Exist",
+      "dates": "4 December 2026 – 31 January 2027",
+      "startISO": "2026-12-04",
+      "endISO": "2027-01-31",
+      "palette": "sap",
+      "pressRelease": "",
+      "installation": [],
+      "isGroup": true,
+      "groupArtists": [
+        "CHARLIE BOOTHRIGHT",
+        "RONAN DAY-LEWIS",
+        "JUNGWON JAY HUR",
+        "JOHN RICHARD",
+        "ATTICUS WAKEFIELD",
+        "EMILY WILCOCK",
+        "LOSEL YAUCH"
+      ],
+      "openingNote": "Opening 4 December 2026",
+      "heroImage": "assets/shows/angels-exist/1796122127728-Screenshot_2026-11-18_at_20_23_33.jpg",
+      "press": []
+    },
+    {
       "id": "angels-exist-3",
       "artistId": null,
       "artist": "Angels Exist",
