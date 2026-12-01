@@ -90,3 +90,28 @@ test('an artist biography survives moving their final solo appearance to a group
   assert.equal(res.status,200);
   assert.equal(harness.data.artists.find(a=>a.id===first.artistId).bio,'<p>Biography.</p>');
 });
+
+test('editing a note preserves the gallery’s established artist URL, bio and palette', async () => {
+  const h=workerHarness({exhibitions:[{id:'autumn',artist:'Alicja Biała',artistId:'alicja-biala',title:'Autumn',palette:'rose'}],artists:[{id:'alicja-biala',name:'Alicja Biała',bio:'Saved biography'}]});
+  const original=structuredClone(h.data.exhibitions[0]);
+  const res=await h.save({id:original.id,artist:original.artist,title:original.title,openingNote:'Friday'},{},{});
+  assert.equal(res.status,401);
+  for(const settings of [{},{baseShow:original}]) {
+    const result=await h.save({id:original.id,artist:original.artist,title:original.title,openingNote:'Friday'},undefined,settings);
+    assert.equal(result.status,200);assert.equal(h.data.exhibitions[0].artistId,'alicja-biala');
+    assert.equal(h.data.exhibitions[0].palette,'rose');assert.equal(h.data.artists[0].bio,'Saved biography');
+  }
+});
+test('retrying a changed create requests reconciliation and never reports the revisions as saved', async()=>{
+  const h=workerHarness();const fields={requestId:'916b4d95-f412-4d02-97d4-d45a67449e01'};
+  const first=await (await h.save({artist:'Eve',title:'Original'},undefined,fields)).json();
+  const revised=await h.save({artist:'Eve',title:'Changed'},undefined,fields);
+  assert.equal(revised.status,409);assert.equal((await revised.json()).existingId,first.id);assert.equal(h.writes,1);
+});
+test('a short-lived session can read content but cannot renew itself',async()=>{
+  const h=workerHarness(); const url='https://example.org/admin/';
+  const send=(path,method,auth)=>h.fetch(new Request(url+path,{method,headers:{Origin:h.env.ALLOWED_ORIGINS,...auth}}));
+  const {session}=await (await send('login','POST',{'X-Admin-Password':h.env.ADMIN_PASSWORD})).json();
+  assert.ok(session);assert.equal((await send('content','GET',{Authorization:'Bearer '+session})).status,200);
+  assert.equal((await send('login','POST',{Authorization:'Bearer '+session})).status,401);
+});

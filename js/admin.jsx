@@ -66,11 +66,40 @@ function adResizeImage(file) {
   });
 }
 
-function adAuthFetch(path, pw, options = {}) {
-  return fetch(ADMIN_ENDPOINT + path, {
-    ...options,
-    headers: { ...(path === "/admin/login" ? {"X-Admin-Password":pw} : {Authorization:"Bearer " + pw}), ...(options.headers || {}) },
-  });
+let pendingSignIn;
+async function adAuthFetch(path, session, options = {}) {
+  const send = (credential,body) => fetch(ADMIN_ENDPOINT + path, {...options,body,
+    headers:{...(path === "/admin/login" ? {"X-Admin-Password":credential} : {Authorization:"Bearer " + credential}),...(options.headers || {})}});
+  let body = options.body;
+  let res = await send(session,body);
+  if (res.status===401 && path!=="/admin/login" && !options.signal?.aborted) {
+    if (!pendingSignIn) pendingSignIn = new Promise(resolve=>{
+      window.dispatchEvent(new CustomEvent("inc-staff-signin",{detail:resolve}));
+    }).finally(()=>{pendingSignIn=null;});
+    const renewed = await pendingSignIn;
+    if (!renewed || options.signal?.aborted) return res;
+    session=renewed; res=await send(session,body);
+  }
+  // A confirmation applies only to the exact value reviewed. The Worker
+  // checks it again inside its optimistic repository transaction.
+  while (res.status===409 && body) {
+    const issue=await res.clone().json().catch(()=>null);
+    const input=JSON.parse(body);
+    if (issue?.existingId && !input.show?.id) {
+      if (!window.confirm("This exhibition already saved. Apply the revised draft to " + (issue.savedShow.title || issue.savedShow.artist) + "?")) return res;
+      input.show.id=issue.existingId; input.baseShow=input.createBase?.show || issue.savedShow;
+      input.baseShow={...input.baseShow,id:issue.existingId,artistId:issue.savedShow.artistId};
+      input.baseBio=input.createBase?.artistBio ?? null;
+    } else if (issue?.conflict) {
+      const {field,current,desired} = issue.conflict;
+      const display=v=>typeof v==="string" ? v : JSON.stringify(v,null,2);
+      if (!window.confirm(field + " changed in another session.\n\nSaved value\n" + display(current) +
+        "\n\nYour value\n" + display(desired) + "\n\nUse your value? Cancel keeps this draft open.")) return res;
+      input.approved={...input.approved,[field]:current};
+    } else return res;
+    body=JSON.stringify(input); res=await send(session,body);
+  }
+  return res;
 }
 
 // Same rule as the Worker's safeHttpUrl (worker/worker.js, the trust boundary):
@@ -187,7 +216,11 @@ function useStaffDraft(key, base) {
     for (const entries of Object.values(latest.current.values))
       if (Array.isArray(entries)) for (const entry of entries) if (entry?.fileName) draftFiles.delete(entry.key);
   }
-  function persist() { sessionStorage.setItem(storageKey, JSON.stringify(latest.current,(k,v)=>k==="file" ? undefined : v)); }
+  function persist(createBase) {
+    if (createBase && !latest.current.createBase) latest.current={...latest.current,createBase};
+    sessionStorage.setItem(storageKey,JSON.stringify(latest.current,(k,v)=>k==="file" ? undefined : v));
+    return latest.current.createBase;
+  }
   return {field,clear,persist,id:draft.id,base:draft.base};
 }
 
@@ -475,10 +508,11 @@ function AdminShowForm({ pw, existing, artists, onSaved, onCancel, onWorking }) 
         heroImage: heroPath,
         installation,
       };
+      const createBase = !init.id ? draft.persist({show,artistBio:bioEdited ? artistBio : undefined}) : undefined;
       const res = await adAuthFetch("/admin/save-show", pw, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({show, requestId:draft.id, baseShow:init.id ? init : undefined, ...(bioEdited ? {artistBio,baseBio:draft.base.bio} : {})}),
+        body: JSON.stringify({show,createBase, requestId:draft.id, baseShow:init.id ? init : undefined, ...(bioEdited ? {artistBio,baseBio:draft.base.bio} : {})}),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || "Save failed.");
@@ -970,6 +1004,12 @@ function AdminPressForm({ pw, site, onSaved, onWorking }) {
 /* ---------- SCREEN -------------------------------------------------------- */
 function AdminScreen() {
   const [pw, setPw] = adState("");
+  const [renew,setRenew] = adState(null);
+  adEffect(()=>{
+    const expired = event=>setRenew(()=>event.detail);
+    window.addEventListener("inc-staff-signin",expired);
+    return ()=>window.removeEventListener("inc-staff-signin",expired);
+  },[]);
   adEffect(() => { sessionStorage.removeItem("inc_admin_pw");setPw(sessionStorage.getItem(ADMIN_PW_KEY) || ""); }, []);
   const authed = !!pw; // signed in iff we hold a password
   if (!ADMIN_ENDPOINT) {
@@ -997,7 +1037,11 @@ function AdminScreen() {
     setPw("");
   }
 
-  return <AdminWorkspace pw={pw} signOut={signOut} />;
+  return <>{renew && <div className="container inc-admin" role="region" aria-label="Renew staff session">
+    <p>Your session expired. Sign in to continue with this draft.</p>
+    <AdminLogin onAuthed={next=>{setPw(next);setRenew(null);renew(next);}}/>
+    <button type="button" onClick={()=>{setRenew(null);renew(null);}}>Keep draft and cancel this request</button>
+  </div>}<AdminWorkspace pw={pw} signOut={signOut} /></>;
 }
 
 function AdminPublication({pw,commit}) {

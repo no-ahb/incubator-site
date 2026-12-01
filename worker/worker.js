@@ -270,12 +270,16 @@ async function writeWithImages(env, owner, repo, data, sha, message, images) {
 }
 
 function equalField(a,b) { return JSON.stringify(a ?? null) === JSON.stringify(b ?? null); }
-function mergeEditedFields(base, current, desired) {
+function conflict(field, current, desired) {
+  return {status:409,error:"Another editor changed " + field + ".",conflict:{field,current:current ?? null,desired:desired ?? null}};
+}
+function mergeEditedFields(base, current, desired, approved = {}) {
   const merged = {...desired};
   for (const field of new Set([...Object.keys(base), ...Object.keys(current), ...Object.keys(desired)])) {
     if (equalField(base[field],current[field])) continue;
     if (!equalField(base[field],desired[field]) && !equalField(current[field],desired[field])) {
-      return {status:409,error:"Another editor changed " + field + ". Your work is still here. Copy that field, reopen the latest version and resolve the difference."};
+      if (approved && Object.hasOwn(approved,field) && equalField(approved[field],current[field])) continue;
+      return conflict(field,current[field],desired[field]);
     }
     if (current[field] === undefined) delete merged[field]; else merged[field] = current[field];
   }
@@ -299,11 +303,13 @@ async function commitJsonUpdate(env, owner, repo, path, mutate, images = []) {
     if (!data) return { status: 500, error: `${path} not found in repo.` };
 
     const outcome = mutate(data);
-    if (outcome.error) return { status: outcome.status, error: outcome.error };
+    if (outcome.error) return outcome;
 
     if (outcome.replay) {
-      const commits = await gh(env, `/repos/${owner}/${repo}/commits?path=data/shows.json&per_page=1`, {method:"GET"});
-      return {ok:true, commit:commits.ok ? (await commits.json())[0]?.sha : null, data};
+      const commits = await gh(env, `/repos/${owner}/${repo}/commits?path=data%2Fshows.json&per_page=100`, {method:"GET"});
+      const history = commits.ok ? await commits.json() : [];
+      const original = Array.isArray(history) && history.find(entry=>entry.commit?.message?.endsWith("Draft " + outcome.replay));
+      return {ok:true,commit:original?.sha || null,data};
     }
     const res = images.length ? await writeWithImages(env, owner, repo, data, sha, outcome.message, images) :
       await writeRepoJson(env, owner, repo, path, data, sha, outcome.message);
@@ -363,22 +369,22 @@ async function sessionSignature(secret, value) {
 }
 async function issueSession(env) {
   const value = "v1." + (Math.floor(Date.now()/1000)+14400) + "." + crypto.randomUUID();
-  return value + "." + await sessionSignature(env.ADMIN_PASSWORD,value);
+  return value + "." + await sessionSignature(env.GITHUB_TOKEN + ":" + env.ADMIN_PASSWORD,value);
 }
 async function validSession(request,env) {
   const token = (request.headers.get("Authorization") || "").match(/^Bearer (v1\.(\d{10})\.[0-9a-f-]{36})\.([a-f0-9]{64})$/);
-  return token && +token[2] > Date.now()/1000 && safeEqual(await sessionSignature(env.ADMIN_PASSWORD,token[1]),token[3]);
+  return token && +token[2] > Date.now()/1000 && safeEqual(await sessionSignature(env.GITHUB_TOKEN + ":" + env.ADMIN_PASSWORD,token[1]),token[3]);
 }
 // Returns null when authorised, or a Response when it should be rejected.
 // Wrong passwords are counted per client IP through the ADMIN_LIMITER binding
 // (wrangler.toml) so the shared password can't be brute-forced from a script;
 // a correct password never touches the counter. Absent binding = no limit
 // (local dev).
-async function requireAdmin(request, env, cors) {
+async function requireAdmin(request, env, cors, passwordOnly = false) {
   if (!env.ADMIN_PASSWORD) {
     return json({ ok: false, error: "Admin not configured (missing ADMIN_PASSWORD)." }, 500, cors);
   }
-  if (await validSession(request,env)) return null;
+  if (!passwordOnly && await validSession(request,env)) return null;
   const provided = request.headers.get("X-Admin-Password") || "";
   if (!safeEqual(provided, env.ADMIN_PASSWORD)) {
     if (env.ADMIN_LIMITER) {
@@ -435,7 +441,7 @@ async function readJsonBody(request, cors) {
 
 // POST /admin/login — validate password only (used to gate the UI).
 async function handleAdminLogin(request, env, cors) {
-  const denied = await requireAdmin(request, env, cors);
+  const denied = await requireAdmin(request, env, cors, true);
   if (denied) return denied;
   return json({ ok:true, session:await issueSession(env), contract:2 }, 200, cors);
 }
@@ -490,7 +496,7 @@ async function handleAdminUpload(request, env, cors) {
   }
   const showId = slugify(payload.showId) || "misc";
   const result = await uploadImageToRepo(env, owner, repo, payload.image, payload.name, `assets/shows/${showId}`);
-  if (result.error) return json({ ok: false, error: result.error }, result.status, cors);
+  if (result.error) return json({...result,ok:false}, result.status, cors);
   return json({ ok: true, path: result.path }, 200, cors);
 }
 
@@ -648,6 +654,8 @@ async function handleAdminSaveShow(request, env, cors) {
       (input.installation !== undefined && !Array.isArray(input.installation)) ||
       (input.groupArtists !== undefined && (!Array.isArray(input.groupArtists) || input.groupArtists.some(n=>typeof n!=="string")))) return json({error:"Invalid exhibition fields."},400,cors);
   const requestId = payload.requestId;
+  const fingerprint = !input.id && requestId ? Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",
+    new TextEncoder().encode(JSON.stringify([normalizeShow(input),payload.artistBio ?? null])))),v=>v.toString(16).padStart(2,"0")).join("") : null;
   if (requestId !== undefined && !/^[0-9a-f-]{36}$/i.test(requestId)) return json({error:"Invalid draft ID."},400,cors);
   if ([input.startISO,input.endISO].some(v=>v && (!/^\d{4}-\d{2}-\d{2}$/.test(v) || isNaN(Date.parse(v)) || new Date(v).toISOString().slice(0,10)!==v)) ||
       (input.startISO && input.endISO && input.endISO < input.startISO)) return json({error:"Check the exhibition dates."},400,cors);
@@ -680,8 +688,12 @@ async function handleAdminSaveShow(request, env, cors) {
     show = normalizeShow(input);
     if (!isEdit) {
       const prior = requestId && data.exhibitions.find(e=>e.adminCreateKey === requestId);
-      if (prior) { show = prior; return {replay:true}; }
-      if (requestId) show.adminCreateKey = requestId;
+      if (prior) {
+        if (prior.adminCreateFingerprint !== fingerprint) return {status:409,error:"This draft was already saved. Review the saved show before applying the changes from this retry.",
+          existingId:prior.id,savedShow:prior,savedBio:data.artists.find(a=>a.id===prior.artistId)?.bio ?? null};
+        show = prior; return {replay:requestId};
+      }
+      if (requestId) { show.adminCreateKey = requestId; show.adminCreateFingerprint = fingerprint; }
       const used = new Set([...data.exhibitions, ...(data.archive || [])].map((e) => e.id));
       show.id = baseId;
       for (let suffix = 2; used.has(show.id); suffix++) show.id = baseId + "-" + suffix;
@@ -694,13 +706,20 @@ async function handleAdminSaveShow(request, env, cors) {
       return {status:400,error:"Choose an uploaded exhibition image before saving."};
     }
     const prevArtistId = idx >= 0 ? data.exhibitions[idx].artistId : null;
+    if (idx >= 0) {
+      const stored = data.exhibitions[idx], original = payload.baseShow || stored;
+      if (!Object.hasOwn(input,"palette")) show.palette = original.palette || "sap";
+      if (!show.isGroup && !original.isGroup && original.artistId && original.artist === show.artist) show.artistId=original.artistId;
+    }
     if (idx >= 0 && payload.baseShow) {
-      const merged = mergeEditedFields(normalizeShow(payload.baseShow), normalizeShow(data.exhibitions[idx]), show);
+      const merged = mergeEditedFields(normalizeShow(payload.baseShow), normalizeShow(data.exhibitions[idx]), show, payload.approved);
       if (merged.error) return merged;
       show = merged.merged;
       if (hasBioUpdate && Object.hasOwn(payload,"baseBio")) {
         const current = data.artists.find(a=>a.id===show.artistId)?.bio;
-        if (!equalField(current,payload.baseBio) && !equalField(current,bio)) return {status:409,error:"The artist biography has changed. Reopen the latest version before applying your edit."};
+        const originalBio = show.artistId === payload.baseShow.artistId ? payload.baseBio : payload.targetBio;
+        if (!equalField(current,originalBio) && !equalField(current,bio) &&
+          !(Object.hasOwn(payload.approved || {},"artistBio") && equalField(payload.approved.artistBio,current))) return conflict("artistBio",current,bio);
       }
     }
     if (idx >= 0) {
@@ -738,10 +757,10 @@ async function handleAdminSaveShow(request, env, cors) {
       data.artists = data.artists.filter((a) => a.id !== prevArtistId);
     }
 
-    return { message: `Admin: save show "${show.title || show.artist}"` };
+    return { message: `Admin: save show "${show.title || show.artist}"` + (!isEdit && requestId ? "\n\nDraft " + requestId : "") };
   }, [show.heroImage,...show.installation].filter(path=>path?.startsWith("assets/uploads/")));
 
-  if (result.error) return json({ ok: false, error: result.error }, result.status, cors);
+  if (result.error) return json({...result,ok:false}, result.status, cors);
   return json({ ok: true, commit:result.commit, site:result.data, id: show.id, press: show.press || [], artistBio: savedBio }, 200, cors);
 }
 
@@ -845,9 +864,9 @@ async function handleAdminSaveContent(request, env, cors) {
       const desired = normalize(payload[name]);
       if (payload.base && Object.hasOwn(payload.base,name) && !equalField(payload.base[name],data[name])) {
         if (name === "press") {
-          if (!equalField(desired,data[name])) return {status:409,error:"Gallery press changed while you were editing. Reopen the latest version to resolve your changes."};
+          if (!equalField(desired,data[name]) && !(Object.hasOwn(payload.approved || {},name) && equalField(payload.approved[name],data[name]))) return conflict(name,data[name],desired);
         } else {
-          const changes = mergeEditedFields(normalize(payload.base[name]), normalize(data[name]), desired);
+          const changes = mergeEditedFields(normalize(payload.base[name]), normalize(data[name]), desired, payload.approved);
           if (changes.error) return changes;
           Object.assign(desired,changes.merged);
         }
@@ -857,7 +876,7 @@ async function handleAdminSaveContent(request, env, cors) {
     }
     return { message: `Admin: update ${sections.join(", ")}` };
   }, [payload.about?.image].filter(path=>typeof path === "string" && path.startsWith("assets/uploads/")));
-  if (result.error) return json({ok:false,error:result.error},result.status,cors);
+  if (result.error) return json({...result,ok:false},result.status,cors);
   return json({ok:true,commit:result.commit,site:result.data},200,cors);
 }
 
@@ -884,7 +903,7 @@ async function handleAdminVisibility(request, env, cors) {
     return { message: `Admin: ${hidden ? "hide" : "unhide"} "${list[idx].title}"` };
   });
 
-  if (result.error) return json({ ok: false, error: result.error }, result.status, cors);
+  if (result.error) return json({...result,ok:false}, result.status, cors);
   return json({ ok:true, id, hidden, commit:result.commit, site:result.data }, 200, cors);
 }
 
@@ -1059,7 +1078,7 @@ export default {
         if (compared.ok && ["ahead","identical"].includes((await compared.json()).status)) return json({state:"Live"},200,cors);
         const runs = await gh(env,prefix + "/actions/workflows/pages.yml/runs?head_sha=" + saved + "&per_page=1");
         const run = runs.ok && (await runs.json()).workflow_runs?.[0];
-        const state = run && ["failure","timed_out","action_required"].includes(run.conclusion) ? "Publish failed" : compared.ok ? "Publishing" : "Status unavailable";
+        const state = !compared.ok || !runs.ok ? "Status unavailable" : run && ["failure","timed_out","action_required"].includes(run.conclusion) ? "Publish failed" : compared.ok ? "Publishing" : "Status unavailable";
         return json({state},200,cors);
       }
       if (path === "/admin/login" && request.method === "POST") return await handleAdminLogin(request, env, cors);

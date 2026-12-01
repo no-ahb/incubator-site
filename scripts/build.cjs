@@ -20,11 +20,11 @@ async function build() {
   const raw = JSON.parse(await fs.readFile(path.join(root,'data/shows.json'),'utf8'));
   const data = {...raw, exhibitions:(raw.exhibitions || []).filter(e => !e.hidden), archive:(raw.archive || []).filter(e => !e.hidden)};
   data.artists = publicArtists(data);
-  for (const show of [...data.exhibitions,...data.archive]) delete show.adminCreateKey;
+  for (const show of [...data.exhibitions,...data.archive]) { delete show.adminCreateKey; delete show.adminCreateFingerprint; }
   await fs.mkdir(path.join(out,'data'),{recursive:true});
   await fs.writeFile(path.join(out,'data/shows.json'),json(data));
   // Publish only the website, never development tools, tests or Worker source.
-  for (const item of ['css','favicon.ico','favicon.svg','apple-touch-icon.png','icon-192.png','icon-512.png','CNAME','_headers']) {
+  for (const item of ['assets','css','favicon.ico','favicon.svg','apple-touch-icon.png','icon-192.png','icon-512.png','CNAME','_headers']) {
     await fs.cp(path.join(root,item), path.join(out,item), {recursive:true});
   }
   const manifest = JSON.parse(await fs.readFile(path.join(root,'site.webmanifest'),'utf8'));
@@ -47,8 +47,6 @@ async function build() {
   for (const ref of refs) {
     const full = path.resolve(root,ref);
     if (!full.startsWith(path.join(root,'assets') + path.sep)) throw new Error('Invalid image path: ' + ref);
-    await fs.mkdir(path.dirname(path.join(out,ref)),{recursive:true});
-    await fs.copyFile(full,path.join(out,ref));
     const input = await fs.readFile(full);
     const meta = await sharp(input).metadata();
     const originalWidth = meta.autoOrient?.width || meta.width;
@@ -136,7 +134,7 @@ async function build() {
   await fs.writeFile(path.join(out,'artists/index.html'), '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex, follow"><meta http-equiv="refresh" content="0;url=/"><title>Incubator</title><link rel="canonical" href="https://www.incubatorart.com/"></head><body><a href="/">Continue to Incubator</a></body></html>');
   await fs.writeFile(path.join(out,'sitemap.xml'),'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' + routes.map(r => `  <url><loc>https://www.incubatorart.com${escape(pagePath(r))}</loc></url>`).join('\n') + '\n</urlset>\n');
   await fs.writeFile(path.join(out,'robots.txt'),'User-agent: *\nAllow: /\n\nSitemap: https://www.incubatorart.com/sitemap.xml\n');
-  await fs.writeFile(path.join(out,'build-info.json'),json({builtAt:renderDate,routes:routes.length,images:refs.size,appBytes:publicApp.size,commit:process.env.GITHUB_SHA || null,workerContract:2}));
+  await fs.writeFile(path.join(out,'build-info.json'),json({builtAt:renderDate,routes:routes.length,images:refs.size,appBytes:publicApp.size,commit:process.env.CF_PAGES_COMMIT_SHA || process.env.GITHUB_SHA || null,workerContract:2}));
   console.log(`Built ${routes.length} public pages, ${refs.size} responsive images; app ${Math.round(publicApp.size/1024)} KB.`);
   dom.window.close();
 }

@@ -150,7 +150,7 @@ async function run(){
       await p.setViewportSize({width:390,height:844});record('layout',{screen:slug,viewport:390,width:await p.evaluate(()=>document.documentElement.scrollWidth)});
     }
     await check('Mobile menu navigation, archive search and exhibition detail',async()=>{
-      await p.goto(base+'/');await button('Menu').click();await p.locator('.inc-overlay').getByRole('link',{name:'Exhibitions',exact:true}).click();await p.getByLabel('Search exhibitions').fill('Angels Exist');await p.getByRole('link',{name:/Angels Exist/}).first().click();await p.getByRole('heading',{name:'Angels Exist',exact:true}).waitFor();await p.goBack();assert.equal(await p.getByLabel('Search exhibitions').inputValue(),'Angels Exist');
+      await p.goto(base+'/');await button('Menu').click();await p.locator('.inc-overlay').getByRole('link',{name:'Exhibitions',exact:true}).click();await p.getByLabel('Search exhibitions').fill('Angels Exist');await p.getByRole('link',{name:/Angels Exist/}).first().click();await p.getByRole('heading',{name:'Angels Exist',exact:true}).waitFor();await p.goBack();await p.waitForFunction(()=>document.querySelector('[aria-label="Search exhibitions"]')?.value==='Angels Exist');
     });
     assert.deepEqual(runtimeErrors,[]);record('runtime',{errors:runtimeErrors});record('summary',{results});if(results.some(([,status])=>status==='failure'))process.exitCode=1;
   }finally{await browser.close();server.kill();}

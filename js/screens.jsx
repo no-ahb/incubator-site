@@ -182,7 +182,7 @@ function ExhibitionsListScreen({ onNav }) {
     const end = Number((e.endISO || e.startISO || "").slice(0,4));
     return start && end >= start && end - start < 20 ? Array.from({length:end-start+1}, (_,i) => String(start+i)) : [];
   }))].sort().reverse(), [all]);
-  msEffect(() => {
+  React.useLayoutEffect(() => {
     let saved = "";
     try { saved = sessionStorage.getItem("incubator:archive") || ""; } catch (_) {}
     const p = new URLSearchParams(window.location.search || saved);
@@ -193,7 +193,7 @@ function ExhibitionsListScreen({ onNav }) {
     setRestored(true);
   }, []);
   msEffect(() => {
-    if (!restored) return;
+    if (!restored || cleanRoute(window.location.pathname) !== "/exhibitions") return;
     const p = new URLSearchParams();
     if (query) p.set("q", query);
     if (filter !== "all") p.set("type", filter);
