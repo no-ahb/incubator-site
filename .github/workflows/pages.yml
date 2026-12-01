@@ -1,58 +1,29 @@
-name: Build and publish website
+name: Verify deployed gallery
 on:
-  push:
-    branches: [main, 'codex/**']
-  pull_request:
   workflow_dispatch:
-  schedule:
-    # Refresh date-based exhibition labels after London midnight in GMT/BST.
-    - cron: '12 0,23 * * *'
+    inputs:
+      expected_commit:
+        description: Production gallery commit
+        type: string
+        required: true
 permissions:
   contents: read
-concurrency:
-  group: pages-${{ github.ref }}
-  cancel-in-progress: false
 jobs:
-  build:
+  verify-live:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: npm
-      - run: npm ci
-      - uses: actions/cache@v4
-        with:
-          path: .cache/images
-          key: images-v1-${{ runner.os }}-${{ hashFiles('package-lock.json', 'assets/**') }}
-          restore-keys: images-v1-${{ runner.os }}-
-      - run: npm run build
-      - run: npm test
-      - name: Run hosted site audit
+      - name: Verify the live release and every listed URL on both hosts
         env:
-          NODE_PATH: ${{ runner.temp }}/audit-deps/node_modules
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: node audit/live-release.cjs
+      - name: Measure the live public gallery in mobile Chrome
+        env:
+          NODE_PATH: ${{ runner.temp }}/gallery-chrome/node_modules
         run: |
-          npm install --prefix "$RUNNER_TEMP/audit-deps" --no-audit --no-fund --ignore-scripts playwright-core@1.65.1 axe-core@4.14.1
+          npm install --prefix "$RUNNER_TEMP/gallery-chrome" --no-audit --no-fund --ignore-scripts playwright-core@1.65.1
           export CHROME_BIN="$(command -v google-chrome)"
-          google-chrome --version
-          npm audit --json > "$RUNNER_TEMP/advisories.json" || true
-          node -e "const d=require(process.argv[1]);console.log('AUDIT advisories',JSON.stringify(d.metadata?.vulnerabilities || d.error))" "$RUNNER_TEMP/advisories.json"
-          node audit/flows.cjs
-      - uses: actions/upload-pages-artifact@v4
-        with:
-          path: _site
-  deploy:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - uses: actions/configure-pages@v5
-      - id: deployment
-        uses: actions/deploy-pages@v4
+          node audit/measure.cjs

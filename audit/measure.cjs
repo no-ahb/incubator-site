@@ -50,7 +50,7 @@ async function run(){
   const browser=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true});
   try {
     for(let trial=1;trial<=3;trial++) {
-      for(const saveData of [false,true]) await measure(browser,'/exhibitions/',true,trial,saveData);
+      for(const route of ['/','/exhibitions/','/exhibitions/angels-exist/']) await measure(browser,route,true,trial);
     }
   }finally{await browser.close();}
 }
