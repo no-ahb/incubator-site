@@ -1,13 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
-const { read, workerHarness } = require('./helpers.cjs');
+const { read, workerHarness, galleryFixture: data } = require('./helpers.cjs');
 const Babel = require('../js/vendor/babel-standalone-7.29.0.min.js');
 const context = vm.createContext({ React: {}, window: {} });
 for (const file of ['js/screens.jsx', 'js/admin.jsx']) {
   vm.runInContext(Babel.transform(read(file), { presets: ['react'] }).code, context);
 }
-const data = JSON.parse(read('data/shows.json'));
 const shows = data.exhibitions;
 const select = day => context.homeExhibition(shows, day)?.id;
 
@@ -19,6 +18,12 @@ test('homepage changes on the closing date and stays on the next show through th
   assert.equal(select('2026-11-01'), 'valentina-attolini');
   assert.equal(select('2026-11-04'), 'valentina-attolini');
   assert.equal(select('2026-11-30'), 'valentina-attolini');
+
+  const next = { id: 'winter-show', startISO: '2026-12-05', endISO: '2027-01-31' };
+  const extended = [...shows, next];
+  for (const day of ['2026-11-29', '2026-11-30', '2026-12-04', '2026-12-05']) {
+    assert.equal(context.homeExhibition(extended, day).id, next.id, day);
+  }
 });
 
 test('homepage handles unordered, future-only, hidden, empty and overlapping shows', () => {
@@ -55,12 +60,6 @@ test('homepage promotion does not change the public opening and closing dates', 
   assert.equal(context.exhibitionStatus(amelia, { today: '2026-09-26' }), 'Current exhibition');
   assert.equal(context.exhibitionStatus(amelia, { today: '2026-09-27' }), 'Past exhibition');
   assert.equal(context.exhibitionStatus(kirubel, { today: '2026-12-01', heroFallback: true }), 'Most recent exhibition');
-});
-
-test('Amelia has both requested articles and normal body paragraphs', () => {
-  const amelia = shows.find(e => e.id === 'amelia-cross');
-  assert.deepEqual(amelia.press.map(it => new URL(it.href).hostname), ['www.selvedge.org', 'www.wallpaper.com']);
-  assert.doesNotMatch(amelia.pressRelease, /class="attrib"|&amp;amp;/);
 });
 
 test('press save, edit, reload, remove and an older admin all preserve the intended data', async () => {

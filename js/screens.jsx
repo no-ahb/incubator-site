@@ -51,7 +51,7 @@ function HomeScreen({ onNav }) {
     return (
       <main className="inc-main">
         <section className="inc-section container">
-          <header className="inc-section__head"><h2>Exhibitions</h2></header>
+          <header className="inc-section__head"><h1>Exhibitions</h1></header>
           <p className="inc-prose" style={{ color: "var(--ink-3)" }}>
             No exhibitions are on view at the moment. Please check back soon.
           </p>
