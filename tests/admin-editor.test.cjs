@@ -15,21 +15,17 @@ async function waitFor(find, description) {
 test('staff can create a show and reopen it while Pages still serves the previous programme', async t => {
   const worker = workerHarness();
   let failRead = false;
+  const login = await worker.fetch(new Request('https://example.org/admin/login',{method:'POST',headers:{Origin:worker.env.ALLOWED_ORIGINS,'X-Admin-Password':worker.env.ADMIN_PASSWORD}}));
+  const {session}=await login.json();
   function openEditor() {
     const dom = new JSDOM(read('_site/admin/index.html'), { url: 'https://www.incubatorart.com/admin/', runScripts: 'outside-only' });
     t.after(() => dom.window.close());
     const { window } = dom;
     const { document } = window;
-    window.sessionStorage.setItem('inc_admin_pw', worker.env.ADMIN_PASSWORD);
+    window.sessionStorage.setItem('inc_staff_session',session);
     window.fetch = async (url, options) => {
       const target = new URL(url, window.location.href);
-      if (target.origin === 'https://api.github.com') {
-        assert.equal(target.pathname, '/repos/no-ahb/incubator-site/contents/data/shows.json');
-        assert.equal(target.searchParams.get('ref'), 'main');
-        assert.equal(options.credentials, 'omit');
-        assert.equal(new Headers(options.headers).has('X-Admin-Password'), false);
-        return failRead ? new Response(null, { status: 503 }) : Response.json(worker.data);
-      }
+      if (target.pathname === '/admin/content' && failRead) return new Response(null, {status:503});
       assert.equal(target.origin, 'https://incubator-report-issue.noahberrie7.workers.dev');
       return worker.fetch(new Request(target, {
         ...options, headers: { ...options.headers, Origin: worker.env.ALLOWED_ORIGINS },

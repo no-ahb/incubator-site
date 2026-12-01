@@ -93,9 +93,7 @@ function MobileMenu({ open, onNav, onClose }) {
           return (
             <>
               <span>{(c.addressLines || []).join(", ")}</span>
-              <a href={c.instagramUrl} target="_blank" rel="noopener">
-                {c.instagramHandle}
-              </a>
+              {c.instagramUrl && <a href={c.instagramUrl} target="_blank" rel="noopener">{c.instagramHandle}</a>}
             </>
           );
         })()}
@@ -173,6 +171,16 @@ function updateMetadata(route) {
   if (schema) schema.textContent = JSON.stringify(meta.jsonld);
 }
 
+let programmeRequest;
+function completeProgramme() {
+  if (!window.__FULL_PROGRAMME__) return Promise.resolve();
+  if (!programmeRequest) programmeRequest = fetch(window.__FULL_PROGRAMME__).then(async response=>{
+    if (!response.ok) throw new Error("Could not load the programme.");
+    const {data,images} = await response.json();
+    setSiteData(data); window.__IMAGE_MANIFEST__ = images; delete window.__FULL_PROGRAMME__;
+  }).catch(error=>{programmeRequest=null;throw error;});
+  return programmeRequest;
+}
 function App() {
   const [route, setRoute] = appState(getRoute());
   const [menuOpen, setMenuOpen] = appState(false);
@@ -186,8 +194,13 @@ function App() {
       .catch(() => setDataState("error"));
   };
 
-  const navigate = (path) => {
+  const navigation = React.useRef(0);
+  const navigate = async (path) => {
     const route = cleanRoute(path);
+    if (route === "/admin" || getRoute() === "/admin") { location.assign(pagePath(route)); return; }
+    const ticket=++navigation.current;
+    try { await completeProgramme(); } catch { if(ticket===navigation.current) location.assign(pagePath(route)); return; }
+    if (ticket!==navigation.current) return;
     if (getRoute() !== route) history.pushState(null, "", pagePath(route));
     withViewTransition(() => {
       setRoute(route);
@@ -207,8 +220,11 @@ function App() {
   }, []);
 
   appEffect(() => {
-    const onRoute = () => {
-      const next = getRoute();
+    const onRoute = async () => {
+      const next = getRoute(), ticket=++navigation.current;
+      if(next==="/admin" || window.location.hash.startsWith("#/admin")) { location.replace(pagePath(next)); return; }
+      try { await completeProgramme(); } catch { if(ticket===navigation.current) location.reload(); return; }
+      if(ticket!==navigation.current) return;
       if (window.location.hash.startsWith("#/")) history.replaceState(null, "", pagePath(next));
       withViewTransition(() => {
         setRoute(next);
@@ -316,7 +332,8 @@ if (window.__SERVER_RENDER__) {
   const node = document.getElementById("root");
   const originalRoute = node.firstElementChild?.getAttribute("data-route");
   const route = getRoute();
-  if (window.location.hash.startsWith("#/")) history.replaceState(null, "", pagePath(route));
-  if (originalRoute === route) ReactDOM.hydrateRoot(node, <App />);
+  window.__RENDER_DATE__ = document.querySelector('meta[name="build-date"]')?.content;
+  if (window.location.hash.startsWith("#/") && originalRoute !== route) location.replace(pagePath(route));
+  else if (originalRoute === route) ReactDOM.hydrateRoot(node, <App />);
   else ReactDOM.createRoot(node).render(<App />);
 }

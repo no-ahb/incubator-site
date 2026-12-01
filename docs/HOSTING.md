@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | The built site (`_site/`) | GitHub Pages, via the build-and-publish Actions workflow | Every push to `main` (including admin commits), plus scheduled date refreshes |
 | Domain `www.incubatorart.com` | DNS at OVH: `www` CNAME → `no-ahb.github.io`, apex A records → GitHub | — |
-| Admin Worker (`worker/`) | Cloudflare Workers, `incubator-report-issue` | Only when someone runs `npx wrangler deploy` |
+| Admin Worker (`worker/`) | Cloudflare Workers, `incubator-report-issue` | The verified main release deploys changed Worker code using a Worker-scoped credential |
 
 The repo is **public**. That is currently *required*: GitHub Pages only serves
 from a private repo on a paid GitHub plan, so making it private on the free
@@ -14,7 +14,9 @@ plan would take the site down.
 
 See [BUILD.md](BUILD.md) for local preview, clean URLs, the build workflow and rollback.
 
-## Optional future move: Cloudflare Pages
+## Cloudflare Pages staging and domain cutover
+
+The connected gallery project is at https://incubator-site.pages.dev. It builds main and branch previews. Confirm the revision in `/build-info.json` on both origins before changing DNS. For the existing external OVH zone, connect the www custom domain in Pages and update only its CNAME. Preserve mail records and the apex redirect. The existing London midnight job also queues a Cloudflare main build when its programme is from a previous day. Its build-only deploy hook is held in the main-only GitHub environment as `GALLERY_PAGES_REFRESH_HOOK`.
 
 Move the site's hosting from GitHub Pages to **Cloudflare Pages**, keep the
 code on GitHub as a **private** repo. Cloudflare Pages deploys from private
@@ -102,7 +104,7 @@ long as the records are copied over.
 
 ### 5. Make the repo private (2 min)
 
-The staff editor reads the latest saved programme through the public GitHub Contents API. Before making the repository private, move that read into the password-protected Worker using its repository token.
+The staff editor reads the latest saved programme through the authenticated Worker. The public site receives a build-time projection of the listed exhibitions. Unlisting is a display choice. Existing public images and repository history remain accessible.
 
 GitHub → repo → **Settings → General → Danger Zone → Change visibility →
 Private**. Then:
@@ -120,9 +122,7 @@ access to the private repo.
 
 - Turn on **Cloudflare → Security → Bots → Bot Fight Mode** (free).
 - The production application is precompiled; there is no browser Babel compiler.
-- The Pages free plan allows 500 builds a month. Every admin save and every
-  uploaded image is one commit, so one build each; a show with ten photos is
-  eleven builds. Plenty for a gallery, but worth knowing.
+- The Pages free plan allows 500 builds a month. The editor stages uploaded images and publishes a show with its images in one commit.
 
 ## What "hardening" was done in the code
 
@@ -152,5 +152,4 @@ access to the private repo.
 - **Wrangler login expires** too. `npx wrangler login` again when a deploy or
   `wrangler tail` says "Not logged in".
 - **`data/shows.json` size.** It is ~260 KB today. The Worker reads and
-  rewrites it on every save through GitHub's Contents API, which caps files at
-  1 MB. Long before that, move press releases out of the file or split it.
+  rewrites it on every save through GitHub's Contents API, and reads the blob directly when GitHub omits inline contents. Track programme size and split long material if it starts delaying staff reads.

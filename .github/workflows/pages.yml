@@ -4,6 +4,15 @@ on:
     branches: [main, 'codex/**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      refresh_pages:
+        description: Request a fresh Cloudflare production build
+        type: boolean
+        default: false
+      compare_live:
+        description: Compare public text, layout and screenshots with the live site
+        type: boolean
+        default: false
   schedule:
     # Refresh date-based exhibition labels after London midnight in GMT/BST.
     - cron: '12 0,23 * * *'
@@ -29,12 +38,76 @@ jobs:
           restore-keys: images-v1-${{ runner.os }}-
       - run: npm run build
       - run: npm test
+      - name: Exercise staff publishing in hosted Chrome
+        env:
+          NODE_PATH: ${{ runner.temp }}/browser-check/node_modules
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser-check" --no-audit --no-fund --ignore-scripts playwright-core@1.65.1 axe-core@4.14.1
+          export CHROME_BIN="$(command -v google-chrome)"
+          node tests/staff-browser.cjs
+      - name: Compare candidate with the public gallery
+        if: (github.event_name == 'pull_request' && contains(github.event.pull_request.body, '[verify public appearance]')) || (github.event_name == 'workflow_dispatch' && inputs.compare_live)
+        env:
+          NODE_PATH: ${{ runner.temp }}/browser-check/node_modules
+        run: CHROME_BIN="$(command -v google-chrome)" node tests/public-release.cjs
+      - uses: actions/upload-artifact@v4
+        if: always() && ((github.event_name == 'pull_request' && contains(github.event.pull_request.body, '[verify public appearance]')) || (github.event_name == 'workflow_dispatch' && inputs.compare_live))
+        with:
+          name: public-visual-comparison
+          path: ${{ runner.temp }}/gallery-visuals
       - uses: actions/upload-pages-artifact@v4
         with:
           path: _site
-  deploy:
+  worker:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: build
+    runs-on: ubuntu-latest
+    environment: gallery-worker-production
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check deployed staff backend
+        id: version
+        run: |
+          release="$(git rev-parse HEAD:worker)"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          active="$(curl --silent --max-time 15 -H 'Origin: https://www.incubatorart.com' https://incubator-report-issue.noahberrie7.workers.dev/version | jq -r '.revision // empty')"
+          if [ "$release" != "$active" ]; then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
+      - name: Deploy the gallery Worker
+        if: steps.version.outputs.changed == 'true'
+        working-directory: worker
+        env:
+          CLOUDFLARE_ACCOUNT_ID: fafeeba51aaa30503566440b5fad1e89
+          CLOUDFLARE_API_TOKEN: ${{ secrets.GALLERY_WORKER_DEPLOY_TOKEN }}
+          RELEASE: ${{ steps.version.outputs.release }}
+        run: npx --yes wrangler@4.170.0 deploy --no-bundle --keep-vars --var "RELEASE:$RELEASE"
+      - name: Verify the production API before publishing the editor
+        env:
+          RELEASE: ${{ steps.version.outputs.release }}
+        run: |
+          for attempt in $(seq 1 12); do
+            if curl -fsS -H 'Origin: https://www.incubatorart.com' https://incubator-report-issue.noahberrie7.workers.dev/version | jq -e --arg rev "$RELEASE" '.contract == 2 and .revision == $rev'; then exit 0; fi
+            sleep 5
+          done
+          exit 1
+      - name: Refresh exhibition dates on Cloudflare Pages
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.refresh_pages)
+        env:
+          GALLERY_PAGES_REFRESH_HOOK: ${{ secrets.GALLERY_PAGES_REFRESH_HOOK }}
+          FORCE_REFRESH: ${{ github.event_name == 'workflow_dispatch' && inputs.refresh_pages }}
+          TZ: Europe/London
+        run: |
+          built="$(curl -fsS --retry 2 --max-time 20 https://incubator-site.pages.dev/build-info.json | jq -er .builtAt)"
+          if [[ "$FORCE_REFRESH" != true && "$(date --date="$built" +%F)" == "$(date +%F)" ]]; then
+            echo "Cloudflare has already built today's programme."
+            exit 0
+          fi
+          curl --fail --silent --show-error --max-time 30 --request POST --output /dev/null "$GALLERY_PAGES_REFRESH_HOOK"
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [build, worker]
     runs-on: ubuntu-latest
     permissions:
       pages: write

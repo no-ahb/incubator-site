@@ -11,7 +11,7 @@
 const { useState: adState, useEffect: adEffect, useRef: adRef } = React;
 
 const ADMIN_ENDPOINT = (window.REPORT_ISSUE_ENDPOINT || "").trim();
-const ADMIN_PW_KEY = "inc_admin_pw";
+const ADMIN_PW_KEY = "inc_staff_session";
 const AD_MAX_DIM = 1600;
 const AD_JPEG_Q = 0.82;
 const AD_MAX_RAW_BYTES = 25 * 1024 * 1024; // guard against reading absurd files
@@ -47,30 +47,58 @@ function adResizeImage(file) {
     const img = new Image();
     img.onload = () => {
       URL.revokeObjectURL(url);
-      let { width, height } = img;
-      const longest = Math.max(width, height);
-      if (longest > AD_MAX_DIM) {
-        const scale = AD_MAX_DIM / longest;
-        width = Math.round(width * scale);
-        height = Math.round(height * scale);
-      }
-      const canvas = document.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext("2d");
-      ctx.drawImage(img, 0, 0, width, height);
-      resolve(canvas.toDataURL("image/jpeg", AD_JPEG_Q));
+      try {
+        const scale = Math.min(1, AD_MAX_DIM / Math.max(img.naturalWidth,img.naturalHeight));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1,Math.round(img.naturalWidth*scale));
+        canvas.height = Math.max(1,Math.round(img.naturalHeight*scale));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("The browser could not prepare the photo.");
+        ctx.drawImage(img,0,0,canvas.width,canvas.height);
+        const result=canvas.toDataURL("image/jpeg",AD_JPEG_Q);
+        if (!result.startsWith("data:image/jpeg;base64,")) throw new Error("The browser could not export the photo.");
+        resolve(result);
+      } catch (error) { reject(error); }
     };
     img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("Could not read that image.")); };
     img.src = url;
   });
 }
 
-function adAuthFetch(path, pw, options = {}) {
-  return fetch(ADMIN_ENDPOINT + path, {
-    ...options,
-    headers: { "X-Admin-Password": pw, ...(options.headers || {}) },
-  });
+let pendingSignIn;
+async function adAuthFetch(path, session, options = {}) {
+  const send = (credential,body) => fetch(ADMIN_ENDPOINT + path, {...options,body,
+    headers:{...(path === "/admin/login" ? {"X-Admin-Password":credential} : {Authorization:"Bearer " + credential}),...(options.headers || {})}});
+  let body = options.body;
+  let res = await send(session,body);
+  if (res.status===401 && path!=="/admin/login" && !options.signal?.aborted) {
+    if (!pendingSignIn) pendingSignIn = new Promise(resolve=>{
+      window.dispatchEvent(new CustomEvent("inc-staff-signin",{detail:resolve}));
+    }).finally(()=>{pendingSignIn=null;});
+    const renewed = await pendingSignIn;
+    if (!renewed || options.signal?.aborted) return res;
+    session=renewed; res=await send(session,body);
+  }
+  // A confirmation applies only to the exact value reviewed. The Worker
+  // checks it again inside its optimistic repository transaction.
+  while (res.status===409 && body) {
+    const issue=await res.clone().json().catch(()=>null);
+    const input=JSON.parse(body);
+    if (issue?.existingId && !input.show?.id) {
+      if (!window.confirm("This exhibition already saved. Apply the revised draft to " + (issue.savedShow.title || issue.savedShow.artist) + "?")) return res;
+      input.show.id=issue.existingId; input.baseShow=input.createBase?.show || issue.savedShow;
+      input.baseShow={...input.baseShow,id:issue.existingId,artistId:issue.savedShow.artistId};
+      input.baseBio=input.createBase?.artistBio ?? null;
+    } else if (issue?.conflict) {
+      const {field,current,desired} = issue.conflict;
+      const display=v=>typeof v==="string" ? v : JSON.stringify(v,null,2);
+      if (!window.confirm(field + " changed in another session.\n\nSaved value\n" + display(current) +
+        "\n\nYour value\n" + display(desired) + "\n\nUse your value? Cancel keeps this draft open.")) return res;
+      input.approved={...input.approved,[field]:current};
+    } else return res;
+    body=JSON.stringify(input); res=await send(session,body);
+  }
+  return res;
 }
 
 // Same rule as the Worker's safeHttpUrl (worker/worker.js, the trust boundary):
@@ -99,7 +127,7 @@ function AdminHealth({ pw }) {
           setMsg({ kind: "warn", text: "The Worker is out of date — run `npx wrangler deploy` in worker/ so saves report real errors and the GitHub token is checked here." });
           return;
         }
-        if (!res.ok || !data || !data.ok || !data.github) return;
+        if (!res.ok || !data?.github) { setMsg({kind:"error",text:"Staff connection unavailable. Sign in again if your session has expired."}); return; }
         const g = data.github;
         if (!g.ok) { setMsg({ kind: "error", text: "Saving is currently broken: " + (g.error || "the Worker cannot reach GitHub.") }); return; }
         if (g.tokenExpires) {
@@ -109,7 +137,7 @@ function AdminHealth({ pw }) {
           }
         }
       })
-      .catch(() => {});
+      .catch(() => { if (alive) setMsg({kind:"warn",text:"Could not check the publishing connection."}); });
     return () => { alive = false; };
   }, [pw]);
   if (!msg) return null;
@@ -131,8 +159,9 @@ function AdminLogin({ onAuthed }) {
       const res = await adAuthFetch("/admin/login", pw, { method: "POST" });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || "Sign-in failed.");
-      sessionStorage.setItem(ADMIN_PW_KEY, pw);
-      onAuthed(pw);
+      if (!data.session || data.contract !== 2) throw new Error("The publishing backend is being updated. Try again shortly.");
+      sessionStorage.setItem(ADMIN_PW_KEY, data.session);
+      onAuthed(data.session);
     } catch (err) {
       setError(err.message || "Sign-in failed.");
       setBusy(false);
@@ -162,6 +191,50 @@ function AdminLogin({ onAuthed }) {
 /* ---------- IMAGE PICKER -------------------------------------------------- */
 // Holds a list of { key, file?, path?, url } image entries. New picks carry a
 // File (uploaded on save); existing ones carry an already-committed path.
+const draftFiles = new Map();
+function useStaffDraft(key, base) {
+  const storageKey = "inc-draft:" + key;
+  const [draft, setDraft] = adState(() => {
+    try { const saved = JSON.parse(sessionStorage.getItem(storageKey)); if (saved) return saved; } catch {}
+    return {id:crypto.randomUUID(), base, values:{}};
+  });
+  const latest = adRef(draft);
+  function field(name, initial) {
+    const read = state => Object.hasOwn(state.values,name) ? state.values[name] : typeof initial === "function" ? initial() : initial;
+    return [read(draft), update => {
+      const prev = latest.current;
+      const value = typeof update === "function" ? update(read(prev)) : update;
+      const next = {...prev,values:{...prev.values,[name]:value}};
+      latest.current = next;
+      setDraft(next);
+      try { sessionStorage.setItem(storageKey,JSON.stringify(next, (k,v)=>k==="file" ? undefined : v)); } catch {}
+    }];
+  }
+  function clear() {
+    sessionStorage.removeItem(storageKey);
+    for (const entries of Object.values(latest.current.values))
+      if (Array.isArray(entries)) for (const entry of entries) if (entry?.fileName) draftFiles.delete(entry.key);
+  }
+  function persist(createBase) {
+    if (createBase && !latest.current.createBase) latest.current={...latest.current,createBase};
+    sessionStorage.setItem(storageKey,JSON.stringify(latest.current,(k,v)=>k==="file" ? undefined : v));
+    return latest.current.createBase;
+  }
+  return {field,clear,persist,id:draft.id,base:draft.base};
+}
+
+function AdminThumbnail({item}) {
+  const file = item.file || draftFiles.get(item.key);
+  const [url,setUrl] = adState("");
+  adEffect(() => {
+    if (!file) return;
+    const preview = URL.createObjectURL(file); setUrl(preview);
+    return () => URL.revokeObjectURL(preview);
+  },[file]);
+  if (!file && !item.path) return <span>Reselect {item.fileName}</span>;
+  return <img src={url || (item.path ? assetUrl(item.path) : undefined)} alt="" />;
+}
+
 function AdminImagePicker({ label, multiple, items, onChange }) {
   const inputRef = adRef(null);
   const [err, setErr] = adState("");
@@ -172,7 +245,10 @@ function AdminImagePicker({ label, multiple, items, onChange }) {
     for (const file of files) {
       if (!AD_ALLOWED_MIME.has(file.type)) { setErr("Only PNG, JPEG, WEBP or GIF."); continue; }
       if (file.size > AD_MAX_RAW_BYTES) { setErr("That image is too large."); continue; }
-      next.push({ key: file.name + ":" + file.size + ":" + file.lastModified, file, url: URL.createObjectURL(file) });
+      const key = crypto.randomUUID();
+      if (!multiple) for (const old of items) draftFiles.delete(old.key);
+      draftFiles.set(key,file);
+      next.push({key,fileName:file.name,file});
     }
     if (!next.length) return;
     onChange(multiple ? [...items, ...next] : next.slice(0, 1));
@@ -180,6 +256,7 @@ function AdminImagePicker({ label, multiple, items, onChange }) {
   }
 
   function remove(key) {
+    draftFiles.delete(key);
     onChange(items.filter((it) => it.key !== key));
   }
 
@@ -189,7 +266,7 @@ function AdminImagePicker({ label, multiple, items, onChange }) {
       <div className="inc-admin__thumbs">
         {items.map((it) => (
           <div key={it.key} className="inc-admin__thumb">
-            <img src={assetUrl(it.url || it.path)} alt="" />
+            <AdminThumbnail item={it} />
             <button type="button" className="inc-report__preview-x" aria-label="Remove image" onClick={() => remove(it.key)}>
               <span aria-hidden="true">✕</span>
             </button>
@@ -258,6 +335,7 @@ function rteToggleIndent(editor) {
 
 function RichTextEditor({ value, onChange, roles, ariaLabel }) {
   const ref = adRef(null);
+  const selection = adRef(null);
   // Initialise the contenteditable DOM once; thereafter it is uncontrolled so
   // the caret never jumps. Form state still holds the canonical string.
   adEffect(() => {
@@ -284,7 +362,16 @@ function RichTextEditor({ value, onChange, roles, ariaLabel }) {
       className="inc-rte__btn"
       title={title}
       // mousedown+preventDefault keeps the text selection while the button is pressed
-      onMouseDown={(e) => { e.preventDefault(); onDo(); }}
+      aria-label={typeof label === "string" ? label + " " + title : title}
+      onMouseDown={e => e.preventDefault()}
+      onClick={() => {
+        ref.current.focus();
+        const sel = window.getSelection();
+        if (selection.current && ref.current.contains(selection.current.commonAncestorContainer)) {
+          sel.removeAllRanges(); sel.addRange(selection.current);
+        }
+        onDo();
+      }}
     >
       {label}
     </button>
@@ -305,7 +392,7 @@ function RichTextEditor({ value, onChange, roles, ariaLabel }) {
       <div
         ref={ref}
         className="inc-rte__area inc-prose"
-        contentEditable
+        contentEditable role="textbox" aria-multiline="true"
         suppressContentEditableWarning
         aria-label={ariaLabel}
         onPaste={(e) => {
@@ -316,43 +403,49 @@ function RichTextEditor({ value, onChange, roles, ariaLabel }) {
           emit();
         }}
         onInput={emit}
-        onBlur={emit}
+        onBlur={() => {
+          const sel = window.getSelection();
+          if (sel.rangeCount && ref.current.contains(sel.getRangeAt(0).commonAncestorContainer)) selection.current = sel.getRangeAt(0).cloneRange();
+          emit();
+        }}
       />
     </div>
   );
 }
 
 /* ---------- SHOW FORM (add / edit) ---------------------------------------- */
-function AdminShowForm({ pw, existing, artists, onSaved, onCancel }) {
-  const init = existing || {};
-  const [isGroup, setIsGroup] = adState(!!init.isGroup);
-  const [artist, setArtist] = adState(init.artist || "");
-  const [title, setTitle] = adState(init.title || "");
-  const [groupArtists, setGroupArtists] = adState(Array.isArray(init.groupArtists) ? init.groupArtists.join("\n") : "");
-  const [startISO, setStartISO] = adState(init.startISO || "");
-  const [endISO, setEndISO] = adState(init.endISO || "");
+function AdminShowForm({ pw, existing, artists, onSaved, onCancel, onWorking }) {
+  const draft = useStaffDraft("show:" + (existing?.id || "new"), {show:existing,bio:artists.find(a=>a.id===existing?.artistId)?.bio ?? null});
+  const init = draft.base.show || {};
+  const [isGroup, setIsGroup] = draft.field("isGroup", !!init.isGroup);
+  const [artist, setArtist] = draft.field("artist", init.artist || "");
+  const [title, setTitle] = draft.field("title", init.title || "");
+  const [groupArtists, setGroupArtists] = draft.field("groupArtists", Array.isArray(init.groupArtists) ? init.groupArtists.join("\n") : "");
+  const [startISO, setStartISO] = draft.field("startISO", init.startISO || "");
+  const [endISO, setEndISO] = draft.field("endISO", init.endISO || "");
   // Free-text opening line ("Opening 9 September, 6–8pm"); shown on the home
   // page and the show page until the show opens.
-  const [openingNote, setOpeningNote] = adState(init.openingNote || "");
+  const [openingNote, setOpeningNote] = draft.field("openingNote", init.openingNote || "");
   // Press release & bio are edited as canonical rich-text HTML. Legacy shows
   // (paragraph arrays) are converted up front so existing content opens already
   // structured; the bio is prefilled from the loaded site data.
-  const [pressRelease, setPressRelease] = adState(() => window.RichText.fromRelease(init.pressRelease));
-  const [press, setPress] = adState((init.press || []).map((it) => ({ pub: it.pub || "", title: it.title || "", href: it.href || "" })));
-  const [artistBio, setArtistBio] = adState(() => {
+  const [pressRelease, setPressRelease] = draft.field("pressRelease", () => window.RichText.fromRelease(init.pressRelease));
+  const [press, setPress] = draft.field("press", (init.press || []).map((it) => ({ pub: it.pub || "", title: it.title || "", href: it.href || "" })));
+  const [artistBio, setArtistBio] = draft.field("artistBio", () => {
     if (init.isGroup) return "";
     const aid = init.artistId || slug(init.artist || "");
     const a = artists.find((x) => x.id === aid);
     return a && a.bio ? window.RichText.fromProse(a.bio) : "";
   });
-  const [bioEdited, setBioEdited] = adState(false);
-  const [hero, setHero] = adState(init.heroImage ? [{ key: "hero", path: init.heroImage }] : []);
-  const [installs, setInstalls] = adState(
+  const [bioEdited, setBioEdited] = draft.field("bioEdited", false);
+  const [hero, setHero] = draft.field("hero", init.heroImage ? [{ key: "hero", path: init.heroImage }] : []);
+  const [installs, setInstalls] = draft.field("installs", 
     (init.installation || [])
       .filter((s) => isImageRef(s))
       .map((p, i) => ({ key: "ex" + i, path: p }))
   );
   const [busy, setBusy] = adState(false);
+  adEffect(()=>{onWorking(busy);return ()=>onWorking(false);},[busy,onWorking]);
   const [status, setStatus] = adState("");
   const [error, setError] = adState("");
 
@@ -361,21 +454,10 @@ function AdminShowForm({ pw, existing, artists, onSaved, onCancel }) {
   // Paths of images already committed during this form session, by entry key,
   // so a save that fails after uploading (and is retried) doesn't upload the
   // same file twice.
-  const uploaded = adRef({});
   async function uploadEntry(entry) {
-    if (entry.path && !entry.file) return entry.path; // already committed
-    if (uploaded.current[entry.key]) return uploaded.current[entry.key];
+    if (entry.path) return entry.path;
     setStatus("Optimising & uploading images…");
-    const dataUrl = await adResizeImage(entry.file);
-    const res = await adAuthFetch("/admin/upload", pw, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ image: dataUrl, name: entry.file.name, showId }),
-    });
-    const data = await res.json().catch(() => null);
-    if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || "Image upload failed.");
-    uploaded.current[entry.key] = data.path;
-    return data.path;
+    return adUploadContentImage(pw,entry,showId);
   }
 
   async function submit(e) {
@@ -404,6 +486,7 @@ function AdminShowForm({ pw, existing, artists, onSaved, onCancel }) {
     setError("");
     setStatus("");
     try {
+      draft.persist();
       const heroPath = hero.length ? await uploadEntry(hero[0]) : "";
       const installation = [];
       for (const it of installs) installation.push(await uploadEntry(it));
@@ -415,7 +498,7 @@ function AdminShowForm({ pw, existing, artists, onSaved, onCancel }) {
         artist: showArtist,
         title: title.trim(),
         groupArtists: isGroup ? groupArtists.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean) : [],
-        dates: adFormatDates(startISO, endISO) || init.dates || "",
+        dates: adFormatDates(startISO, endISO) || ((!init.startISO && !init.endISO) ? init.dates || "" : ""),
         startISO: startISO.trim(),
         endISO: endISO.trim(),
         openingNote: openingNote.trim(),
@@ -424,19 +507,21 @@ function AdminShowForm({ pw, existing, artists, onSaved, onCancel }) {
         heroImage: heroPath,
         installation,
       };
+      const createBase = !init.id ? draft.persist({show,artistBio:bioEdited ? artistBio : undefined}) : undefined;
       const res = await adAuthFetch("/admin/save-show", pw, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ show, ...(bioEdited ? { artistBio } : {}) }),
+        body: JSON.stringify({show,createBase, requestId:draft.id, baseShow:init.id ? init : undefined, ...(bioEdited ? {artistBio,baseBio:draft.base.bio} : {})}),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || "Save failed.");
 
       // A legacy Worker may omit press in its response after committing the
       // show. Retrying this form would create a second exhibition.
+      draft.clear();
       onSaved(!Array.isArray(data.press) && articles.length
         ? "The show was saved. Check its press links in Edit before making further changes."
-        : "Show saved. It will appear on the public site after publishing finishes.");
+        : "Show saved.", data);
     } catch (err) {
       setError(err.message || "Save failed.");
       setBusy(false);
@@ -445,7 +530,7 @@ function AdminShowForm({ pw, existing, artists, onSaved, onCancel }) {
   }
 
   return (
-    <form className="inc-admin__form" onSubmit={submit}>
+    <form className="inc-admin__form" onSubmit={submit}><fieldset className="inc-admin__fields" disabled={busy}>
       <label className="inc-admin__check"><input type="checkbox" checked={isGroup} onChange={(e) => setIsGroup(e.target.checked)} /> Group show (multiple artists)</label>
 
       <div className="inc-admin__formgrid">
@@ -458,8 +543,8 @@ function AdminShowForm({ pw, existing, artists, onSaved, onCancel }) {
 
       {isGroup && (
         <>
-          <label className="inc-report__label">Participating artists</label>
-          <textarea className="inc-report__textarea" rows={5} value={groupArtists} onChange={(e) => setGroupArtists(e.target.value)} placeholder="One name per line (or comma-separated)." />
+          <label htmlFor="staff-groupArtists" className="inc-report__label">Participating artists</label>
+          <textarea className="inc-report__textarea" rows={5} id="staff-groupArtists" value={groupArtists} onChange={(e) => setGroupArtists(e.target.value)} placeholder="One name per line (or comma-separated)." />
         </>
       )}
 
@@ -499,9 +584,9 @@ function AdminShowForm({ pw, existing, artists, onSaved, onCancel }) {
 
       <div className="inc-admin__actions">
         <button type="submit" className="inc-report__btn" disabled={busy}>{busy ? "Working…" : existing ? "Save changes" : "Add show"}</button>
-        <button type="button" className="inc-admin__btn-ghost" onClick={onCancel} disabled={busy}>Cancel</button>
+        <button type="button" className="inc-admin__btn-ghost" onClick={() => { if (window.confirm("Discard this exhibition draft?")) { draft.clear(); onCancel(); } }} disabled={busy}>Cancel</button>
       </div>
-    </form>
+    </fieldset></form>
   );
 }
 
@@ -521,7 +606,7 @@ function AdminShows({ pw, shows, onEdit, onToggle }) {
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || "Update failed.");
-      onToggle(show.id, !show.hidden);
+      onToggle(show.id, !show.hidden, data);
     } catch (err) {
       setError(err.message || "Update failed.");
     } finally {
@@ -531,6 +616,7 @@ function AdminShows({ pw, shows, onEdit, onToggle }) {
 
   return (
     <div className="inc-admin__shows">
+      <p className="inc-admin__hint">Hide unlists a show. Previously shared image links can still open.</p>
       {error ? <p className="inc-report__error">{error}</p> : null}
       <ul className="inc-admin__list">
         {shows.map((s) => (
@@ -541,7 +627,7 @@ function AdminShows({ pw, shows, onEdit, onToggle }) {
             </span>
             <span className="inc-admin__row-actions">
               <button type="button" className="inc-admin__btn-ghost" onClick={() => onEdit(s)}>Edit</button>
-              <button type="button" className="inc-admin__btn-ghost" disabled={busyId === s.id} onClick={() => toggle(s)}>
+              <button type="button" className="inc-admin__btn-ghost" title="Unlisting removes the exhibition from the website. Previously published files and repository history remain public." disabled={busyId === s.id} onClick={() => toggle(s)}>
                 {busyId === s.id ? "…" : s.hidden ? "Unhide" : "Hide"}
               </button>
             </span>
@@ -659,28 +745,32 @@ function AdminIssues({ pw }) {
 /* ---------- PAGE-CONTENT FORMS (About / Contact / Press) ------------------ */
 // Upload one picked image entry (reuses the show-image flow). Returns its path,
 // or the already-committed path when the entry wasn't re-picked.
+const stagedImages = new WeakMap();
 async function adUploadContentImage(pw, entry, dir) {
   if (!entry) return "";
-  if (entry.path && !entry.file) return entry.path;
-  const dataUrl = await adResizeImage(entry.file);
-  const res = await adAuthFetch("/admin/upload", pw, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ image: dataUrl, name: entry.file.name, showId: dir }),
-  });
-  const data = await res.json().catch(() => null);
-  if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || "Image upload failed.");
+  if (entry.path) return entry.path;
+  const file = entry.file || draftFiles.get(entry.key);
+  if (!file) throw new Error("Remove and reselect " + entry.fileName + " before saving.");
+  if (stagedImages.has(file)) return stagedImages.get(file);
+  const dataUrl = await adResizeImage(file);
+  const res = await adAuthFetch("/admin/upload", pw, {method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({stage:true,image:dataUrl,name:file.name,showId:dir})});
+  const data = await res.json();
+  if (!res.ok || !data.ok) throw new Error(data.error || "Image upload failed.");
+  stagedImages.set(file,data.path);
   return data.path;
 }
 
 /* ABOUT --------------------------------------------------------------------- */
-function AdminAboutForm({ pw, site, onSaved }) {
+function AdminAboutForm({ pw, site, onSaved, onWorking }) {
+  const draft = useStaffDraft("about",site.about ?? null);
   const fallback = (typeof DEFAULT_ABOUT !== "undefined" && DEFAULT_ABOUT) || { paragraphs: [], image: "", team: [] };
-  const init = site.about || fallback;
-  const [paragraphs, setParagraphs] = adState(Array.isArray(init.paragraphs) ? init.paragraphs.join("\n\n") : "");
-  const [image, setImage] = adState(init.image ? [{ key: "about", path: init.image }] : []);
-  const [team, setTeam] = adState(Array.isArray(init.team) && init.team.length ? init.team.map((m) => ({ ...m })) : [{ name: "", role: "" }]);
+  const init = draft.base || fallback;
+  const [paragraphs, setParagraphs] = draft.field("paragraphs", Array.isArray(init.paragraphs) ? init.paragraphs.join("\n\n") : "");
+  const [image, setImage] = draft.field("image", init.image ? [{ key: "about", path: init.image }] : []);
+  const [team, setTeam] = draft.field("team", Array.isArray(init.team) && init.team.length ? init.team.map((m) => ({ ...m })) : [{ name: "", role: "" }]);
   const [busy, setBusy] = adState(false);
+  adEffect(()=>{onWorking(busy);return ()=>onWorking(false);},[busy,onWorking]);
   const [status, setStatus] = adState("");
   const [error, setError] = adState("");
 
@@ -702,11 +792,12 @@ function AdminAboutForm({ pw, site, onSaved }) {
       };
       const res = await adAuthFetch("/admin/save-content", pw, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ about }),
+        body: JSON.stringify({about,base:{about:draft.base}}),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || "Save failed.");
-      onSaved();
+      draft.clear();
+      onSaved(data);
     } catch (err) {
       setError(err.message || "Save failed.");
     } finally {
@@ -715,10 +806,10 @@ function AdminAboutForm({ pw, site, onSaved }) {
   }
 
   return (
-    <form className="inc-admin__form" onSubmit={submit}>
-      <label className="inc-report__label">Intro paragraphs</label>
+    <form className="inc-admin__form" onSubmit={submit}><fieldset className="inc-admin__fields" disabled={busy}>
+      <label htmlFor="staff-paragraphs" className="inc-report__label">Intro paragraphs</label>
       <p className="inc-admin__hint">One paragraph per block, separated by a blank line. Wrap text in <strong>**double asterisks**</strong> for <strong>bold</strong> and <em>*single asterisks*</em> for <em>italic</em> (e.g. italic show titles).</p>
-      <textarea className="inc-report__textarea" rows={8} value={paragraphs} onChange={(e) => setParagraphs(e.target.value)} placeholder="One paragraph per block, separated by a blank line.  Use **bold** and *italic*." />
+      <textarea className="inc-report__textarea" rows={8} id="staff-paragraphs" value={paragraphs} onChange={(e) => setParagraphs(e.target.value)} placeholder="One paragraph per block, separated by a blank line.  Use **bold** and *italic*." />
 
       <AdminImagePicker label="Gallery photo" multiple={false} items={image} onChange={setImage} />
 
@@ -737,15 +828,16 @@ function AdminAboutForm({ pw, site, onSaved }) {
       <div className="inc-admin__actions">
         <button type="submit" className="inc-report__btn" disabled={busy}>{busy ? "Working…" : "Save About page"}</button>
       </div>
-    </form>
+    </fieldset></form>
   );
 }
 
 /* CONTACT ------------------------------------------------------------------- */
-function AdminContactForm({ pw, site, onSaved }) {
+function AdminContactForm({ pw, site, onSaved, onWorking }) {
+  const draft = useStaffDraft("contact",site.contact ?? null);
   const fallback = (typeof DEFAULT_CONTACT !== "undefined" && DEFAULT_CONTACT) || {};
   const init = { ...fallback, ...(site.contact || {}) };
-  const [f, setF] = adState({
+  const [f, setF] = draft.field("f", {
     addressLines: (init.addressLines || []).join("\n"),
     hours: (init.hours || []).join("\n"),
     enquiriesEmail: init.enquiriesEmail || "",
@@ -758,6 +850,7 @@ function AdminContactForm({ pw, site, onSaved }) {
     mapCaption: init.mapCaption || "",
   });
   const [busy, setBusy] = adState(false);
+  adEffect(()=>{onWorking(busy);return ()=>onWorking(false);},[busy,onWorking]);
   const [error, setError] = adState("");
   const set = (k) => (e) => setF((prev) => ({ ...prev, [k]: e.target.value }));
 
@@ -765,6 +858,7 @@ function AdminContactForm({ pw, site, onSaved }) {
     e.preventDefault();
     setBusy(true); setError("");
     try {
+      if ([f.instagramUrl,f.mailingListUrl].some(v=>v.trim() && !adNormalizeUrl(v))) throw new Error("Enter a valid web link before saving.");
       const splitLines = (s) => s.split(/\n+/).map((x) => x.trim()).filter(Boolean);
       const contact = {
         ...f,
@@ -775,11 +869,12 @@ function AdminContactForm({ pw, site, onSaved }) {
       };
       const res = await adAuthFetch("/admin/save-content", pw, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ contact }),
+        body: JSON.stringify({contact,base:{contact:draft.base}}),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || "Save failed.");
-      onSaved();
+      draft.clear();
+      onSaved(data);
     } catch (err) {
       setError(err.message || "Save failed.");
     } finally {
@@ -788,12 +883,12 @@ function AdminContactForm({ pw, site, onSaved }) {
   }
 
   return (
-    <form className="inc-admin__form" onSubmit={submit}>
-      <label className="inc-report__label">Address (one line per row)</label>
-      <textarea className="inc-report__textarea" rows={3} value={f.addressLines} onChange={set("addressLines")} />
+    <form className="inc-admin__form" onSubmit={submit}><fieldset className="inc-admin__fields" disabled={busy}>
+      <label htmlFor="staff-f-addressLines" className="inc-report__label">Address (one line per row)</label>
+      <textarea className="inc-report__textarea" rows={3} id="staff-f-addressLines" value={f.addressLines} onChange={set("addressLines")} />
 
-      <label className="inc-report__label">Opening hours (one line per row)</label>
-      <textarea className="inc-report__textarea" rows={3} value={f.hours} onChange={set("hours")} />
+      <label htmlFor="staff-f-hours" className="inc-report__label">Opening hours (one line per row)</label>
+      <textarea className="inc-report__textarea" rows={3} id="staff-f-hours" value={f.hours} onChange={set("hours")} />
 
       <div className="inc-admin__formgrid">
         <label>General enquiries email<input className="inc-report__input" value={f.enquiriesEmail} onChange={set("enquiriesEmail")} /></label>
@@ -804,29 +899,31 @@ function AdminContactForm({ pw, site, onSaved }) {
         <label>Map search location<input className="inc-report__input" value={f.mapQuery} onChange={set("mapQuery")} placeholder="Address for Google Maps" /></label>
       </div>
 
-      <label className="inc-report__label">Internship / submissions note</label>
-      <textarea className="inc-report__textarea" rows={3} value={f.internshipText} onChange={set("internshipText")} />
+      <label htmlFor="staff-f-internshipText" className="inc-report__label">Internship / submissions note</label>
+      <textarea className="inc-report__textarea" rows={3} id="staff-f-internshipText" value={f.internshipText} onChange={set("internshipText")} />
 
-      <label className="inc-report__label">Map caption</label>
-      <input className="inc-report__input" value={f.mapCaption} onChange={set("mapCaption")} placeholder="e.g. Nearest tube — Baker Street…" />
+      <label htmlFor="staff-f-mapCaption" className="inc-report__label">Map caption</label>
+      <input className="inc-report__input" id="staff-f-mapCaption" value={f.mapCaption} onChange={set("mapCaption")} placeholder="e.g. Nearest tube — Baker Street…" />
 
       {error ? <p className="inc-report__error">{error}</p> : null}
       <div className="inc-admin__actions">
         <button type="submit" className="inc-report__btn" disabled={busy}>{busy ? "Working…" : "Save Contact page"}</button>
       </div>
-    </form>
+    </fieldset></form>
   );
 }
 
 /* PRESS --------------------------------------------------------------------- */
-function AdminPressForm({ pw, site, onSaved }) {
-  const init = Array.isArray(site.press) ? site.press : [];
-  const [groups, setGroups] = adState(
+function AdminPressForm({ pw, site, onSaved, onWorking }) {
+  const draft = useStaffDraft("press",site.press ?? null);
+  const init = Array.isArray(draft.base) ? draft.base : [];
+  const [groups, setGroups] = draft.field("groups", 
     init.length
       ? init.map((g) => ({ year: String(g.year || ""), items: (g.items || []).map((it) => ({ pub: it.pub || "", title: it.title || "", href: it.href || "" })) }))
       : []
   );
   const [busy, setBusy] = adState(false);
+  adEffect(()=>{onWorking(busy);return ()=>onWorking(false);},[busy,onWorking]);
   const [error, setError] = adState("");
 
   const mutate = (fn) => setGroups((gs) => fn(gs.map((g) => ({ ...g, items: g.items.map((it) => ({ ...it })) }))));
@@ -861,11 +958,12 @@ function AdminPressForm({ pw, site, onSaved }) {
     try {
       const res = await adAuthFetch("/admin/save-content", pw, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ press }),
+        body: JSON.stringify({press,base:{press:draft.base}}),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || "Save failed.");
-      onSaved();
+      draft.clear();
+      onSaved(data);
     } catch (err) {
       setError(err.message || "Save failed.");
     } finally {
@@ -874,7 +972,7 @@ function AdminPressForm({ pw, site, onSaved }) {
   }
 
   return (
-    <form className="inc-admin__form" onSubmit={submit}>
+    <form className="inc-admin__form" onSubmit={submit}><fieldset className="inc-admin__fields" disabled={busy}>
       {groups.length === 0 && <p className="inc-admin__muted">No press items yet. Add a year to begin.</p>}
       {groups.map((g, gi) => (
         <div key={gi} className="inc-admin__pressyear" style={{ borderTop: "1px solid var(--line, #ddd)", paddingTop: "var(--s-4)", marginTop: "var(--s-4)" }}>
@@ -899,15 +997,21 @@ function AdminPressForm({ pw, site, onSaved }) {
       <div className="inc-admin__actions">
         <button type="submit" className="inc-report__btn" disabled={busy}>{busy ? "Working…" : "Save Press page"}</button>
       </div>
-    </form>
+    </fieldset></form>
   );
 }
 
 /* ---------- SCREEN -------------------------------------------------------- */
 function AdminScreen() {
   const [pw, setPw] = adState("");
-  adEffect(() => { setPw(sessionStorage.getItem(ADMIN_PW_KEY) || ""); }, []);
-  const authed = !!pw; // signed in iff we hold a password
+  const [renew,setRenew] = adState(null);
+  adEffect(()=>{
+    const expired = event=>setRenew(()=>event.detail);
+    window.addEventListener("inc-staff-signin",expired);
+    return ()=>window.removeEventListener("inc-staff-signin",expired);
+  },[]);
+  adEffect(() => { sessionStorage.removeItem("inc_admin_pw");setPw(sessionStorage.getItem(ADMIN_PW_KEY) || ""); }, []);
+  const authed = !!pw;
   if (!ADMIN_ENDPOINT) {
     return (
       <main className="inc-main"><div className="container inc-admin">
@@ -928,10 +1032,38 @@ function AdminScreen() {
 
   function signOut() {
     sessionStorage.removeItem(ADMIN_PW_KEY);
+    for (const key of Object.keys(sessionStorage)) if (key.startsWith("inc-draft:") || key==="inc-receipt") sessionStorage.removeItem(key);
+    draftFiles.clear();
     setPw("");
   }
 
-  return <AdminWorkspace pw={pw} signOut={signOut} />;
+  return <>{renew && <div className="container inc-admin" role="region" aria-label="Renew staff session">
+    <p>Your session expired. Sign in to continue with this draft.</p>
+    <AdminLogin onAuthed={next=>{setPw(next);setRenew(null);renew(next);}}/>
+    <button type="button" onClick={()=>{setRenew(null);renew(null);}}>Keep draft and cancel this request</button>
+  </div>}<AdminWorkspace pw={pw} signOut={signOut} /></>;
+}
+
+function AdminPublication({pw,commit}) {
+  const [state,setState] = adState("Publishing");
+  adEffect(()=>{
+    if (!commit) return;
+    let stopped=false, timer;
+    async function check() {
+      let next="Status unavailable";
+      try {
+        const live = await fetch("/build-info.json", {cache:"no-store"}).then(r=>r.json());
+        if (live.commit === commit) next="Live";
+        else if (live.commit) {
+          const response = await adAuthFetch("/admin/publication?saved=" + commit + "&live=" + live.commit + "&host=" + (live.host || "github"),pw);
+          if (response.ok) next=(await response.json()).state;
+        } else next="Publishing";
+      } catch {}
+      if (!stopped) { setState(next); if (next!=="Live") timer=setTimeout(check,20000); }
+    }
+    check(); return ()=>{stopped=true;clearTimeout(timer);};
+  },[pw,commit]);
+  return <a href={"https://github.com/no-ahb/incubator-site/actions/workflows/pages.yml?query=" + encodeURIComponent("branch:main " + (commit || ""))} target="_blank" rel="noopener">{commit ? state : "Publishing status"}</a>;
 }
 
 function AdminWorkspace({ pw, signOut }) {
@@ -940,19 +1072,17 @@ function AdminWorkspace({ pw, signOut }) {
   const [site, setSite] = adState(null);
   const [loadError, setLoadError] = adState("");
   const [revision, setRevision] = adState(0);
+  const [formVersion,setFormVersion] = adState(0);
   const [flash, setFlash] = adState("");
+  const [receipt,setReceipt] = adState(()=>sessionStorage.getItem("inc-receipt") || "");
+  const [working,onWorking] = adState(false);
 
   adEffect(() => {
     const controller = new AbortController();
     async function loadSavedContent() {
-      // The Worker commits to main. Pages can still be serving an older
-      // build. Read the public source without forwarding the staff password.
-      const res = await fetch("https://api.github.com/repos/no-ahb/incubator-site/contents/data/shows.json?ref=main", {
-        headers: { Accept: "application/vnd.github.raw+json" },
-        credentials: "omit", cache: "no-store", signal: controller.signal,
-      });
-      if (!res.ok) throw new Error("GitHub returned " + res.status + ".");
-      const saved = await res.json();
+      const res = await adAuthFetch("/admin/content",pw,{method:"GET",cache:"no-store",signal:controller.signal});
+      if (!res.ok) throw new Error(res.status === 404 ? "The staff backend needs updating." : "The backend returned " + res.status + ".");
+      const {site:saved} = await res.json();
       if (!Array.isArray(saved.exhibitions) || !Array.isArray(saved.artists)) throw new Error("Unexpected content format.");
       if (!controller.signal.aborted) setSite(saved);
     }
@@ -960,10 +1090,9 @@ function AdminWorkspace({ pw, signOut }) {
       if (!controller.signal.aborted) setLoadError("Could not load the latest saved content. " + err.message);
     });
     return () => controller.abort();
-  }, [revision]);
+  }, [revision,pw]);
 
   function refresh() {
-    setSite(null);
     setLoadError("");
     setRevision(n => n + 1);
   }
@@ -971,20 +1100,21 @@ function AdminWorkspace({ pw, signOut }) {
   function startAdd() { setEditing(null); setTab("form"); }
   function startEdit(show) { setEditing(show); setTab("form"); }
 
-  function afterSave(message) {
-    setEditing(null);
-    setTab("shows");
-    setFlash(message);
-    refresh();
+  function acknowledge(result) {
+    if (result?.commit) sessionStorage.setItem("inc-receipt", result.commit);
+    else sessionStorage.removeItem("inc-receipt");
+    setReceipt(result?.commit || "");
+    setLoadError("");
+    if (result?.site) setSite(result.site); else refresh();
   }
-
-  function afterToggle(id, hidden) {
-    afterSave((hidden ? "Hidden" : "Unhidden") + ". The public site updates when publishing finishes.");
+  function afterSave(message,result) {
+    setEditing(null); setTab("shows"); setFlash(message); acknowledge(result);
   }
-
-  function afterContentSave() {
-    setFlash("Saved. The public site updates when publishing finishes.");
-    refresh();
+  function afterToggle(id,hidden,result) {
+    afterSave(hidden ? "Exhibition unlisted." : "Exhibition listed.",result);
+  }
+  function afterContentSave(result) {
+    setFlash("Saved."); acknowledge(result); setFormVersion(n=>n+1);
   }
 
   return (
@@ -992,21 +1122,21 @@ function AdminWorkspace({ pw, signOut }) {
       <div className="container inc-admin">
         <header className="inc-admin__head">
           <h1>Admin</h1>
-          <button type="button" className="inc-admin__btn-ghost" onClick={signOut}>Sign out</button>
+          <button type="button" className="inc-admin__btn-ghost" disabled={working} onClick={signOut}>Sign out</button>
         </header>
 
         <AdminHealth pw={pw} />
-        {flash && <p className="inc-admin__flash" role="status">{flash} <a href="https://github.com/no-ahb/incubator-site/actions/workflows/pages.yml?query=branch%3Amain" target="_blank" rel="noopener">Publishing status</a></p>}
+        {(flash || receipt) && <p className="inc-admin__flash" role="status">{flash || "Last save."} <AdminPublication key={receipt} pw={pw} commit={receipt}/></p>}
         {loadError ? <p role="alert">{loadError} <button type="button" onClick={refresh}>Retry loading</button></p>
           : !site && <p role="status">Loading saved content…</p>}
 
         <nav className="inc-admin__tabs" aria-label="Admin sections">
-          <button disabled={!site} className={tab === "shows" ? "is-active" : ""} onClick={() => { setTab("shows"); setEditing(null); }}>Shows</button>
-          <button disabled={!site} className={tab === "form" ? "is-active" : ""} onClick={() => { if (tab !== "form") startAdd(); }}>{editing ? "Edit show" : "Add show"}</button>
-          <button disabled={!site} className={tab === "about" ? "is-active" : ""} onClick={() => { setTab("about"); setEditing(null); }}>About</button>
-          <button disabled={!site} className={tab === "contact" ? "is-active" : ""} onClick={() => { setTab("contact"); setEditing(null); }}>Contact</button>
-          <button disabled={!site} className={tab === "press" ? "is-active" : ""} onClick={() => { setTab("press"); setEditing(null); }}>Press</button>
-          <button className={tab === "issues" ? "is-active" : ""} onClick={() => setTab("issues")}>Issues</button>
+          <button disabled={!site || working} className={tab === "shows" ? "is-active" : ""} onClick={() => { setTab("shows"); setEditing(null); }}>Shows</button>
+          <button disabled={!site || working} className={tab === "form" ? "is-active" : ""} onClick={() => { if (tab !== "form") startAdd(); }}>{editing ? "Edit show" : "Add show"}</button>
+          <button disabled={!site || working} className={tab === "about" ? "is-active" : ""} onClick={() => { setTab("about"); setEditing(null); }}>About</button>
+          <button disabled={!site || working} className={tab === "contact" ? "is-active" : ""} onClick={() => { setTab("contact"); setEditing(null); }}>Contact</button>
+          <button disabled={!site || working} className={tab === "press" ? "is-active" : ""} onClick={() => { setTab("press"); setEditing(null); }}>Press</button>
+          <button className={tab === "issues" ? "is-active" : ""} disabled={working} onClick={() => setTab("issues")}>Issues</button>
         </nav>
 
         {site && tab === "shows" && (
@@ -1024,14 +1154,14 @@ function AdminWorkspace({ pw, signOut }) {
             pw={pw}
             existing={editing}
             artists={site.artists}
-            onSaved={afterSave}
+            onWorking={onWorking} onSaved={afterSave}
             onCancel={() => { setTab("shows"); setEditing(null); }}
           />
         )}
 
-        {site && tab === "about" && <AdminAboutForm pw={pw} site={site} onSaved={afterContentSave} />}
-        {site && tab === "contact" && <AdminContactForm pw={pw} site={site} onSaved={afterContentSave} />}
-        {site && tab === "press" && <AdminPressForm pw={pw} site={site} onSaved={afterContentSave} />}
+        {site && tab === "about" && <AdminAboutForm pw={pw} key={formVersion} site={site} onWorking={onWorking} onSaved={afterContentSave} />}
+        {site && tab === "contact" && <AdminContactForm pw={pw} key={formVersion} site={site} onWorking={onWorking} onSaved={afterContentSave} />}
+        {site && tab === "press" && <AdminPressForm pw={pw} key={formVersion} site={site} onWorking={onWorking} onSaved={afterContentSave} />}
 
         {tab === "issues" && <AdminIssues pw={pw} />}
       </div>

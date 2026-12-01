@@ -55,7 +55,7 @@ function corsHeaders(origin, allowed) {
   return {
     "Access-Control-Allow-Origin": ok ? origin : allowed[0] || "null",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-Admin-Password",
+    "Access-Control-Allow-Headers": "Content-Type, X-Admin-Password, Authorization",
     "Access-Control-Max-Age": "86400",
     Vary: "Origin",
   };
@@ -64,7 +64,7 @@ function corsHeaders(origin, allowed) {
 function json(data, status, headers) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json", ...headers },
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...headers },
   });
 }
 
@@ -226,7 +226,10 @@ async function readRepoJson(env, owner, repo, path) {
   if (res.status === 404) return { sha: null, json: null };
   if (!res.ok) throw new GitHubError(res.status, `read ${path}`);
   const data = await res.json();
-  return { sha: data.sha, json: JSON.parse(decodeBase64Utf8(data.content)) };
+  if (data.content && data.encoding !== "none") return { sha: data.sha, json: JSON.parse(decodeBase64Utf8(data.content)) };
+  const blob = await gh(env, `/repos/${owner}/${repo}/git/blobs/${data.sha}`);
+  if (!blob.ok) throw new GitHubError(blob.status, "read programme blob");
+  return { sha: data.sha, json: JSON.parse(decodeBase64Utf8((await blob.json()).content)) };
 }
 
 async function writeRepoJson(env, owner, repo, path, obj, sha, message) {
@@ -238,11 +241,56 @@ async function writeRepoJson(env, owner, repo, path, obj, sha, message) {
   });
 }
 
+// Publish the programme and staged image blobs as one fast-forward commit.
+async function writeWithImages(env, owner, repo, data, sha, message, images) {
+  const prefix = `/repos/${owner}/${repo}`;
+  const head = await gh(env, prefix + "/git/ref/heads/main");
+  if (!head.ok) return head;
+  const parent = (await head.json()).object.sha;
+  const atHead = await gh(env, prefix + "/contents/data/shows.json?ref=" + parent);
+  if (!atHead.ok) return atHead;
+  if ((await atHead.json()).sha !== sha) return new Response(null, {status:409});
+  const revision = await gh(env, prefix + "/git/commits/" + parent);
+  if (!revision.ok) return revision;
+  const tree = [{path:SHOWS_PATH, mode:"100644", type:"blob", content:JSON.stringify(data,null,2) + "\n"}];
+  for (const path of new Set(images)) {
+    const match = /^assets\/uploads\/([a-f0-9]{40})\.(?:jpg|png|webp|gif)$/.exec(path);
+    if (!match) return new Response(null, {status:400});
+    tree.push({path, mode:"100644", type:"blob", sha:match[1]});
+  }
+  const post = (path, body, method="POST") => gh(env, prefix + path, {method,body:JSON.stringify(body)});
+  const nextTree = await post("/git/trees", {base_tree:(await revision.json()).tree.sha,tree});
+  if (!nextTree.ok) return nextTree;
+  const commit = await post("/git/commits", {message,tree:(await nextTree.json()).sha,parents:[parent]});
+  if (!commit.ok) return commit;
+  const next = (await commit.json()).sha;
+  const update = await post("/git/refs/heads/main", {sha:next,force:false}, "PATCH");
+  if (update.status === 422) return new Response(null,{status:409});
+  return update.ok ? Response.json({commit:{sha:next}}) : update;
+}
+
+function equalField(a,b) { return JSON.stringify(a ?? null) === JSON.stringify(b ?? null); }
+function conflict(field, current, desired) {
+  return {status:409,error:"Another editor changed " + field + ".",conflict:{field,current:current ?? null,desired:desired ?? null}};
+}
+function mergeEditedFields(base, current, desired, approved = {}) {
+  const merged = {...desired};
+  for (const field of new Set([...Object.keys(base), ...Object.keys(current), ...Object.keys(desired)])) {
+    if (equalField(base[field],current[field])) continue;
+    if (!equalField(base[field],desired[field]) && !equalField(current[field],desired[field])) {
+      if (approved && Object.hasOwn(approved,field) && equalField(approved[field],current[field])) continue;
+      return conflict(field,current[field],desired[field]);
+    }
+    if (current[field] === undefined) delete merged[field]; else merged[field] = current[field];
+  }
+  return {merged};
+}
+
 // Read-modify-write a JSON file with a single retry on a concurrent-edit (409)
 // conflict. `mutate(data)` edits `data` in place and returns either
 // { message } (commit it) or { status, error } (abort with that response).
 // Returns { ok: true } or { status, error } for the caller to surface.
-async function commitJsonUpdate(env, owner, repo, path, mutate) {
+async function commitJsonUpdate(env, owner, repo, path, mutate, images = []) {
   for (let attempt = 0; attempt < 2; attempt++) {
     let sha, data;
     try {
@@ -255,11 +303,18 @@ async function commitJsonUpdate(env, owner, repo, path, mutate) {
     if (!data) return { status: 500, error: `${path} not found in repo.` };
 
     const outcome = mutate(data);
-    if (outcome.error) return { status: outcome.status, error: outcome.error };
+    if (outcome.error) return outcome;
 
-    const res = await writeRepoJson(env, owner, repo, path, data, sha, outcome.message);
-    if (res.ok) return { ok: true };
-    if (res.status === 409 && attempt === 0) continue; // stale sha — reread and retry
+    if (outcome.replay) {
+      const commits = await gh(env, `/repos/${owner}/${repo}/commits?path=data%2Fshows.json&per_page=100`, {method:"GET"});
+      const history = commits.ok ? await commits.json() : [];
+      const original = Array.isArray(history) && history.find(entry=>entry.commit?.message?.endsWith("Draft " + outcome.replay));
+      return {ok:true,commit:original?.sha || null,data};
+    }
+    const res = images.length ? await writeWithImages(env, owner, repo, data, sha, outcome.message, images) :
+      await writeRepoJson(env, owner, repo, path, data, sha, outcome.message);
+    if (res.ok) return { ok:true, commit:(await res.json()).commit?.sha, data };
+    if (res.status === 409) { if (attempt === 0) continue; return {status:409,error:"The programme changed during the save. Retry to use the latest version."}; } // stale sha — reread and retry
     const detail = await res.text();
     console.error("commit failed:", res.status, detail);
     return { status: 502, error: githubFailureMessage(res.status) };
@@ -305,15 +360,31 @@ async function createLabeledIssue(env, owner, repo, payload, cors) {
    ADMIN  (POST/GET /admin/*)  — password-gated
    =========================================================================== */
 
+// A short-lived staff session is invalidated when the shared password rotates.
+async function sessionSignature(secret, value) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw",enc.encode(secret),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+  const signature = new Uint8Array(await crypto.subtle.sign("HMAC",key,enc.encode("incubator-staff:" + value)));
+  return Array.from(signature,b=>b.toString(16).padStart(2,"0")).join("");
+}
+async function issueSession(env) {
+  const value = "v1." + (Math.floor(Date.now()/1000)+14400) + "." + crypto.randomUUID();
+  return value + "." + await sessionSignature(env.GITHUB_TOKEN + ":" + env.ADMIN_PASSWORD,value);
+}
+async function validSession(request,env) {
+  const token = (request.headers.get("Authorization") || "").match(/^Bearer (v1\.(\d{10})\.[0-9a-f-]{36})\.([a-f0-9]{64})$/);
+  return token && +token[2] > Date.now()/1000 && safeEqual(await sessionSignature(env.GITHUB_TOKEN + ":" + env.ADMIN_PASSWORD,token[1]),token[3]);
+}
 // Returns null when authorised, or a Response when it should be rejected.
 // Wrong passwords are counted per client IP through the ADMIN_LIMITER binding
 // (wrangler.toml) so the shared password can't be brute-forced from a script;
 // a correct password never touches the counter. Absent binding = no limit
 // (local dev).
-async function requireAdmin(request, env, cors) {
+async function requireAdmin(request, env, cors, passwordOnly = false) {
   if (!env.ADMIN_PASSWORD) {
     return json({ ok: false, error: "Admin not configured (missing ADMIN_PASSWORD)." }, 500, cors);
   }
+  if (!passwordOnly && await validSession(request,env)) return null;
   const provided = request.headers.get("X-Admin-Password") || "";
   if (!safeEqual(provided, env.ADMIN_PASSWORD)) {
     if (env.ADMIN_LIMITER) {
@@ -348,7 +419,21 @@ async function adminGate(request, env, cors) {
 // Parse a JSON body, returning { payload } or { error: Response }.
 async function readJsonBody(request, cors) {
   try {
-    return { payload: await request.json() };
+    if (tooLarge(request)) return {error:json({error:"Submission too large."},413,cors)};
+    const reader = request.body?.getReader();
+    if (!reader) return {error:json({error:"Missing submission."},400,cors)};
+    const decoder = new TextDecoder(), chunks = [];
+    let size=0;
+    for (;;) {
+      const {done,value} = await reader.read();
+      if (done) break;
+      size+=value.byteLength;
+      if (size>MAX_REQUEST_BYTES) { await reader.cancel(); return {error:json({error:"Submission too large."},413,cors)}; }
+      chunks.push(decoder.decode(value,{stream:true}));
+    }
+    const payload = JSON.parse(chunks.join("") + decoder.decode());
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return {error:json({error:"Expected a form submission."},400,cors)};
+    return {payload};
   } catch (_) {
     return { error: json({ ok: false, error: "Invalid JSON." }, 400, cors) };
   }
@@ -356,9 +441,9 @@ async function readJsonBody(request, cors) {
 
 // POST /admin/login — validate password only (used to gate the UI).
 async function handleAdminLogin(request, env, cors) {
-  const denied = await requireAdmin(request, env, cors);
+  const denied = await requireAdmin(request, env, cors, true);
   if (denied) return denied;
-  return json({ ok: true }, 200, cors);
+  return json({ ok:true, session:await issueSession(env), contract:2 }, 200, cors);
 }
 
 // GET /admin/health — can the Worker still talk to GitHub? A read-only probe of
@@ -400,9 +485,18 @@ async function handleAdminUpload(request, env, cors) {
   if (body.error) return body.error;
   const payload = body.payload;
 
+  if (payload.stage === true) {
+    const parsed = parseDataUrl(payload.image);
+    if (!parsed || !EXT_FOR_MIME[parsed.mime] || parsed.base64.length * 0.75 > MAX_SCREENSHOT_BYTES) return json(BAD_IMAGE,400,cors);
+    const result = await gh(env, `/repos/${owner}/${repo}/git/blobs`, {method:"POST",body:JSON.stringify({content:parsed.base64,encoding:"base64"})});
+    if (!result.ok) return json({error:githubFailureMessage(result.status)},502,cors);
+    const sha = (await result.json()).sha;
+    if (!/^[0-9a-f]{40}$/.test(sha)) return json({error:"Image storage returned an invalid receipt."},502,cors);
+    return json({ok:true,path:"assets/uploads/" + sha + "." + EXT_FOR_MIME[parsed.mime]},200,cors);
+  }
   const showId = slugify(payload.showId) || "misc";
   const result = await uploadImageToRepo(env, owner, repo, payload.image, payload.name, `assets/shows/${showId}`);
-  if (result.error) return json({ ok: false, error: result.error }, result.status, cors);
+  if (result.error) return json({...result,ok:false}, result.status, cors);
   return json({ ok: true, path: result.path }, 200, cors);
 }
 
@@ -465,6 +559,22 @@ function normalizeRich(value) {
 
 // Build a clean show entry from posted fields, preserving the field shape the
 // site reads. Unknown fields are dropped.
+function validImagePath(path) {
+  if (typeof path !== "string") return false;
+  return /^assets\/[\w./ -]+\.(?:jpe?g|png|webp|gif|avif)$/i.test(path) && !path.split("/").includes("..");
+}
+function validSection(name,value) {
+  const record = v => v && typeof v === "object" && !Array.isArray(v);
+  const strings = v => Array.isArray(v) && v.every(x=>typeof x==="string");
+  if(name==="press") return Array.isArray(value) && value.every(g=>record(g) && /^[1-9]\d{3}$/.test(g.year) && Array.isArray(g.items) &&
+    g.items.every(it=>record(it) && typeof it.title==="string" && it.title.trim() && (!it.href || safeHttpUrl(it.href))));
+  if(!record(value)) return false;
+  if(name==="about") return (typeof value.paragraphs==="string" || strings(value.paragraphs)) && (!value.image || validImagePath(value.image)) &&
+    Array.isArray(value.team) && value.team.every(m=>record(m) && typeof m.name==="string" && typeof m.role==="string");
+  return ["addressLines","hours"].every(k=>strings(value[k]) || typeof value[k]==="string") &&
+    ["instagramUrl","mailingListUrl"].every(k=>!value[k] || safeHttpUrl(value[k])) &&
+    Object.keys(value).every(k=>["addressLines","hours"].includes(k) || typeof value[k]==="string");
+}
 function normalizeShow(input) {
   // Group shows have no single artist: the title names the show and the
   // participant list carries the artists, so there's no per-artist page to key.
@@ -539,7 +649,17 @@ async function handleAdminSaveShow(request, env, cors) {
   if (body.error) return body.error;
   const payload = body.payload;
 
-  const show = normalizeShow(payload.show || {});
+  const input = payload.show || {};
+  if (!input || typeof input!=="object" || Array.isArray(input) ||
+      (input.installation !== undefined && !Array.isArray(input.installation)) ||
+      (input.groupArtists !== undefined && (!Array.isArray(input.groupArtists) || input.groupArtists.some(n=>typeof n!=="string")))) return json({error:"Invalid exhibition fields."},400,cors);
+  const requestId = payload.requestId;
+  const fingerprint = !input.id && requestId ? Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",
+    new TextEncoder().encode(JSON.stringify([normalizeShow(input),payload.artistBio ?? null])))),v=>v.toString(16).padStart(2,"0")).join("") : null;
+  if (requestId !== undefined && !/^[0-9a-f-]{36}$/i.test(requestId)) return json({error:"Invalid draft ID."},400,cors);
+  if ([input.startISO,input.endISO].some(v=>v && (!/^\d{4}-\d{2}-\d{2}$/.test(v) || isNaN(Date.parse(v)) || new Date(v).toISOString().slice(0,10)!==v)) ||
+      (input.startISO && input.endISO && input.endISO < input.startISO)) return json({error:"Check the exhibition dates."},400,cors);
+  let show = normalizeShow(input);
   const isEdit = !!(payload.show && payload.show.id);
   const baseId = show.id;
   if (Object.prototype.hasOwnProperty.call(payload.show || {}, "press") &&
@@ -565,14 +685,43 @@ async function handleAdminSaveShow(request, env, cors) {
 
     // An omitted ID means create, even when the artist/title slug is already
     // used. Recalculate after a concurrent-write retry against the latest IDs.
+    show = normalizeShow(input);
     if (!isEdit) {
+      const prior = requestId && data.exhibitions.find(e=>e.adminCreateKey === requestId);
+      if (prior) {
+        if (prior.adminCreateFingerprint !== fingerprint) return {status:409,error:"This draft was already saved. Review the saved show before applying the changes from this retry.",
+          existingId:prior.id,savedShow:prior,savedBio:data.artists.find(a=>a.id===prior.artistId)?.bio ?? null};
+        show = prior; return {replay:requestId};
+      }
+      if (requestId) { show.adminCreateKey = requestId; show.adminCreateFingerprint = fingerprint; }
       const used = new Set([...data.exhibitions, ...(data.archive || [])].map((e) => e.id));
       show.id = baseId;
       for (let suffix = 2; used.has(show.id); suffix++) show.id = baseId + "-" + suffix;
     }
     const idx = data.exhibitions.findIndex((e) => e.id === show.id);
     if (isEdit && idx < 0) return { status: 404, error: "This exhibition no longer exists. Reload the list before editing." };
+    // Allow existing historical references to survive an unrelated edit.
+    const oldImages = [data.exhibitions[idx]?.heroImage,...(data.exhibitions[idx]?.installation || [])];
+    if ([show.heroImage,...show.installation].some(path=>path && !oldImages.includes(path) && !validImagePath(path))) {
+      return {status:400,error:"Choose an uploaded exhibition image before saving."};
+    }
     const prevArtistId = idx >= 0 ? data.exhibitions[idx].artistId : null;
+    if (idx >= 0) {
+      const stored = data.exhibitions[idx], original = payload.baseShow || stored;
+      if (!Object.hasOwn(input,"palette")) show.palette = original.palette || "sap";
+      if (!show.isGroup && !original.isGroup && original.artistId && original.artist === show.artist) show.artistId=original.artistId;
+    }
+    if (idx >= 0 && payload.baseShow) {
+      const merged = mergeEditedFields(normalizeShow(payload.baseShow), normalizeShow(data.exhibitions[idx]), show, payload.approved);
+      if (merged.error) return merged;
+      show = merged.merged;
+      if (hasBioUpdate && Object.hasOwn(payload,"baseBio")) {
+        const current = data.artists.find(a=>a.id===show.artistId)?.bio;
+        const originalBio = show.artistId === payload.baseShow.artistId ? payload.baseBio : payload.targetBio;
+        if (!equalField(current,originalBio) && !equalField(current,bio) &&
+          !(Object.hasOwn(payload.approved || {},"artistBio") && equalField(payload.approved.artistBio,current))) return conflict("artistBio",current,bio);
+      }
+    }
     if (idx >= 0) {
       // Editing: always carry the prior hidden flag (the form never sets it).
       const merged = { ...data.exhibitions[idx], ...show };
@@ -602,15 +751,17 @@ async function handleAdminSaveShow(request, env, cors) {
     // rename), drop the now-orphaned artist record when no show references it —
     // otherwise a direct /artists/<id> URL would resolve to a dead page.
     if (prevArtistId && prevArtistId !== show.artistId &&
-        !data.exhibitions.some((e) => e.artistId === prevArtistId)) {
+        ![...data.exhibitions,...(data.archive || [])].some(e => e.artistId === prevArtistId ||
+          (e.groupArtists || []).some(name => slugify(name) === prevArtistId ||
+            name.trim().toLowerCase() === data.artists.find(a=>a.id===prevArtistId)?.name?.trim().toLowerCase()))) {
       data.artists = data.artists.filter((a) => a.id !== prevArtistId);
     }
 
-    return { message: `Admin: save show "${show.title || show.artist}"` };
-  });
+    return { message: `Admin: save show "${show.title || show.artist}"` + (!isEdit && requestId ? "\n\nDraft " + requestId : "") };
+  }, [show.heroImage,...show.installation].filter(path=>path?.startsWith("assets/uploads/")));
 
-  if (result.error) return json({ ok: false, error: result.error }, result.status, cors);
-  return json({ ok: true, id: show.id, press: show.press || [], artistBio: savedBio }, 200, cors);
+  if (result.error) return json({...result,ok:false}, result.status, cors);
+  return json({ ok: true, commit:result.commit, site:result.data, id: show.id, press: show.press || [], artistBio: savedBio }, 200, cors);
 }
 
 /* ---------------------------------------------------------------------------
@@ -707,14 +858,26 @@ async function handleAdminSaveContent(request, env, cors) {
 
   const result = await commitJsonUpdate(env, owner, repo, SHOWS_PATH, (data) => {
     const sections = [];
-    if (hasAbout) { data.about = normalizeAbout(payload.about); sections.push("about"); }
-    if (hasContact) { data.contact = normalizeContact(payload.contact); sections.push("contact"); }
-    if (hasPress) { data.press = normalizePress(payload.press); sections.push("press"); }
+    for (const [name,normalize] of Object.entries({about:normalizeAbout,contact:normalizeContact,press:normalizePress})) {
+      if (!Object.hasOwn(payload,name)) continue;
+      if (!validSection(name,payload[name])) return {status:400,error:"Check the " + name + " fields before saving."};
+      const desired = normalize(payload[name]);
+      if (payload.base && Object.hasOwn(payload.base,name) && !equalField(payload.base[name],data[name])) {
+        if (name === "press") {
+          if (!equalField(desired,data[name]) && !(Object.hasOwn(payload.approved || {},name) && equalField(payload.approved[name],data[name]))) return conflict(name,data[name],desired);
+        } else {
+          const changes = mergeEditedFields(normalize(payload.base[name]), normalize(data[name]), desired, payload.approved);
+          if (changes.error) return changes;
+          Object.assign(desired,changes.merged);
+        }
+      }
+      data[name] = desired;
+      sections.push(name);
+    }
     return { message: `Admin: update ${sections.join(", ")}` };
-  });
-
-  if (result.error) return json({ ok: false, error: result.error }, result.status, cors);
-  return json({ ok: true }, 200, cors);
+  }, [payload.about?.image].filter(path=>typeof path === "string" && path.startsWith("assets/uploads/")));
+  if (result.error) return json({...result,ok:false},result.status,cors);
+  return json({ok:true,commit:result.commit,site:result.data},200,cors);
 }
 
 // POST /admin/visibility — { id, hidden:boolean }.
@@ -740,8 +903,8 @@ async function handleAdminVisibility(request, env, cors) {
     return { message: `Admin: ${hidden ? "hide" : "unhide"} "${list[idx].title}"` };
   });
 
-  if (result.error) return json({ ok: false, error: result.error }, result.status, cors);
-  return json({ ok: true, id, hidden }, 200, cors);
+  if (result.error) return json({...result,ok:false}, result.status, cors);
+  return json({ ok:true, id, hidden, commit:result.commit, site:result.data }, 200, cors);
 }
 
 // POST /admin/create-issue — password-gated issue creation from the admin panel.
@@ -818,12 +981,8 @@ function buildReminderMime(from, to, subject, body) {
   ].join("\r\n");
 }
 
-// Runs on the cron trigger: if a visible show ends in exactly REMINDER_LEAD_DAYS,
-// email the gallery so the next show's details get uploaded in time. No-ops
-// unless Email Routing (SEND_EMAIL) and REMINDER_FROM are configured.
-// Assumes a single daily cron run: the exact-day match sends once (no de-dup
-// state), so keep the crons entry to one run per day. A dropped run means that
-// day's reminder is missed — acceptable for a low-stakes nudge.
+// Claim eligible reminders once. A later daily run catches missed days before
+// the actual closing date. Delivery remains disabled until email is configured.
 async function handleScheduled(env) {
   const from = (env.REMINDER_FROM || "").trim();
   if (!env.SEND_EMAIL || !from || !env.GITHUB_TOKEN) return;
@@ -838,20 +997,28 @@ async function handleScheduled(env) {
     return;
   }
   const shows = data && Array.isArray(data.exhibitions) ? data.exhibitions : [];
-  const target = isoDaysFromNow(REMINDER_LEAD_DAYS);
-  const ending = shows.filter((e) => !e.hidden && e.endISO === target);
+  const target = isoDaysFromNow(REMINDER_LEAD_DAYS), today = isoDaysFromNow(0);
+  const ending = shows.filter(e => !e.hidden && e.endISO >= today && e.endISO <= target);
 
   for (const show of ending) {
     const name = show.title || show.artist || "the current exhibition";
     const when = show.dates || target;
     const subject = `Reminder: “${name}” ends ${when} — upload the next show`;
     const body =
-      `“${name}” ends on ${when} (in ${REMINDER_LEAD_DAYS} days).\n\n` +
+      `“${name}” ends on ${when} on ${show.endISO}.\n\n` +
       `Please add the next exhibition's details on the admin page so the site ` +
       `switches over in time:\n${ADMIN_URL}\n\n` +
       `Until the next show is published, the site will label this one ` +
       `“Most recent exhibition”.\n`;
     try {
+      // Atomically claim each show/date once, even on overlapping cron runs.
+      // An ambiguous mail response requires checking delivery before a manual retry.
+      const key = "ops/reminders/" + slugify(show.id) + "-" + show.endISO + ".json";
+      const claim = await writeRepoJson(env,owner,repo,key,{claimedAt:new Date().toISOString()},null,"Reserve gallery reminder");
+      if (!claim.ok) {
+        if (claim.status===422 || claim.status===409) continue;
+        throw new Error("Reminder claim failed (" + claim.status + ")");
+      }
       await env.SEND_EMAIL.send(
         new EmailMessage(from, REMINDER_TO, buildReminderMime(from, REMINDER_TO, subject, body))
       );
@@ -889,6 +1056,33 @@ export default {
 
     try {
       // Admin routes (all password-gated inside their handlers).
+      if (path === "/version" && request.method === "GET") return json({contract:2,revision:env.RELEASE || null},200,cors);
+      if (path === "/admin/content" && request.method === "GET") {
+        const gate = await adminGate(request,env,cors);
+        if (gate.error) return gate.error;
+        const stored = await readRepoJson(env,gate.owner,gate.repo,SHOWS_PATH);
+        return json({ok:true,site:stored.json},200,cors);
+      }
+      if (path === "/admin/publication" && request.method === "GET") {
+        const gate = await adminGate(request,env,cors);
+        if (gate.error) return gate.error;
+        const params = new URL(request.url).searchParams;
+        const saved = params.get("saved"), live = params.get("live");
+        if (![saved,live].every(v=>/^[a-f0-9]{40}$/.test(v))) return json({error:"Invalid revision."},400,cors);
+        const prefix = `/repos/${gate.owner}/${gate.repo}`;
+        const compared = await gh(env,prefix + "/compare/" + saved + "..." + live + "?per_page=1");
+        if (compared.ok && ["ahead","identical"].includes((await compared.json()).status)) return json({state:"Live"},200,cors);
+        if (params.get("host")==="cloudflare") {
+          const checks=await gh(env,prefix + "/commits/" + saved + "/check-runs?check_name=Cloudflare%20Pages");
+          if (!compared.ok || !checks.ok) return json({state:"Status unavailable"},200,cors);
+          const check=(await checks.json()).check_runs?.[0];
+          return json({state:check && ["failure","timed_out","action_required"].includes(check.conclusion) ? "Publish failed" : "Publishing"},200,cors);
+        }
+        const runs = await gh(env,prefix + "/actions/workflows/pages.yml/runs?head_sha=" + saved + "&per_page=1");
+        const run = runs.ok && (await runs.json()).workflow_runs?.[0];
+        const state = !compared.ok || !runs.ok ? "Status unavailable" : run && ["failure","timed_out","action_required"].includes(run.conclusion) ? "Publish failed" : compared.ok ? "Publishing" : "Status unavailable";
+        return json({state},200,cors);
+      }
       if (path === "/admin/login" && request.method === "POST") return await handleAdminLogin(request, env, cors);
       if (path === "/admin/health" && request.method === "GET") return await handleAdminHealth(request, env, cors);
       if (path === "/admin/upload" && request.method === "POST") return await handleAdminUpload(request, env, cors);

@@ -6,6 +6,7 @@
   "scripts": {
     "build": "node scripts/build.cjs",
     "test": "node --test tests/*.test.cjs",
+    "posttest": "node scripts/verify-pages-backend.cjs",
     "preview": "node scripts/preview.cjs"
   },
   "devDependencies": {

@@ -489,3 +489,15 @@ html { scroll-behavior: smooth; }
 .inc-year-filter { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .inc-year-filter select { font: inherit; color: inherit; background: transparent; border: 1px solid var(--rule, #ddd); border-radius: 0; padding: 8px; }
 .inc-reset { font: inherit; background: none; border: 0; padding: 0; color: var(--green); cursor: pointer; text-decoration: underline; }
+
+.inc-admin__fields { display: contents; }
+.inc-admin__tabs { flex-wrap: wrap; }
+.inc-admin__flash { color: #186233; }
+@media (max-width: 600px) {
+  .mock .inc-press-item { grid-template-columns: minmax(0,1fr) auto; }
+  .inc-press-item__title, .inc-press-item__pub { min-width: 0; overflow-wrap: anywhere; }
+}
+
+@media (prefers-contrast: more) {
+  .inc-btn { background-color: #087234; color: #fff; }
+}

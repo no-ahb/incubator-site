@@ -4,35 +4,31 @@ A one-file Cloudflare Worker that powers the staff admin page at
 `https://www.incubatorart.com/#/admin`: add / edit / hide shows, edit the
 About, Contact and Press pages, and file or list issue reports. It holds the
 GitHub token server-side and commits every change to `data/shows.json` (and
-images under `assets/`) in the repo, so the site redeploys on push. The
-browser never sees the token; the Worker checks the admin password on every
-request.
+images under `assets/uploads/`) in the repo, so the site redeploys on push. The
+browser never sees the token; the Worker authenticates each staff request. The editor exchanges the shared password for a four-hour bearer session. Signing out drops the session and its drafts.
 
 The site finds the Worker through `window.REPORT_ISSUE_ENDPOINT` in
 `index.html`.
 
 ## Endpoints
 
-Every request must come from an allow-listed origin and carry an
-`X-Admin-Password` header. A wrong password returns 401; after 10 wrong
-passwords in a minute from one IP the Worker answers 429 for the rest of that
-minute (the `ADMIN_LIMITER` binding in `wrangler.toml`). Cloudflare counts
-this per edge server, not globally: a browser (which reuses its connection)
-is throttled reliably, but a script opening a fresh connection per guess can
-spread across servers. It raises the cost of guessing rather than capping it;
-the real defence is a long password. Once the domain is on Cloudflare, a
-zone-level rate-limiting rule (free plan includes one) can cap it properly.
+Requests require an allowed origin. Sign in with the shared password at `/admin/login` and send the returned session in the Authorization header with the Bearer scheme. The Worker still accepts the password header from older clients. Rotation invalidates existing sessions. Failed authentication is rate-limited at the edge.
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/admin/login` | POST | Validate the password (gates the UI). |
+| `/admin/content` | GET | Load the committed programme with staff authentication. |
+| `/admin/publication` | GET | Compare a saved commit with the public build revision and report its release state. |
+| `/version` | GET | Read the public API contract from an allowed origin. |
 | `/admin/health` | GET | Can the Worker reach GitHub? Returns the token's expiry date. The admin page shows a banner from this. |
 | `/admin/save-show` | POST | Create or edit a show (+ upsert its artist). |
 | `/admin/visibility` | POST | Hide / unhide a show. |
-| `/admin/upload` | POST | Upload one image to `assets/shows/<id>/`. |
+| `/admin/upload` | POST | Stage a content-addressed image blob. A compatible legacy upload writes its own commit. |
 | `/admin/save-content` | POST | Save the About / Contact / Press page content. |
 | `/admin/issues` | GET | List open reported issues. |
 | `/admin/create-issue` | POST | File a new issue from the admin page. |
+
+For a new draft, retain the same `requestId` across retries. For edits, send the originally opened `baseShow` or page section. The Worker merges independent fields and identifies overlapping values for review. The staff editor stages photos and publishes them with the programme in one commit. Saves return their committed programme and Git revision.
 
 For `/admin/save-show`, omit `show.id` to create an exhibition. The Worker
 chooses a unique ID, including when an artist has multiple untitled shows.
@@ -62,7 +58,7 @@ opens issues was a spam vector.
    GitHub → Settings → Developer settings → Personal access tokens →
    Fine-grained tokens → Generate new token.
    - Repository access: **only** `no-ahb/incubator-site`.
-   - Permissions: **Contents: Read and write**, **Issues: Read and write**.
+   - Permissions: **Contents: Read and write**, **Issues: Read and write**, **Actions: Read** for build status.
    - Expiration: choose **1 year** (the maximum). Fine-grained tokens always
      expire; put the date in your calendar. See "Rotate the GitHub token".
 
@@ -98,16 +94,7 @@ Delete the old token on GitHub afterwards.
 
 ## Deploying a code change
 
-A push to `main` deploys the **site**, not the Worker. After editing
-`worker.js` or `wrangler.toml`:
-
-```bash
-cd worker
-npx wrangler deploy
-```
-
-The admin page tells you when the deployed Worker is older than the site
-expects ("The Worker is out of date").
+The main release builds and tests the site, then compares the live Worker revision with the repository’s Worker tree. A changed backend deploys using the gallery-only credential in the main-only GitHub environment. The release verifies the Worker contract and revision before deploying the GitHub Pages editor. Cloudflare Pages builds the same repository separately.
 
 ## Testing locally without touching GitHub
 
@@ -121,5 +108,5 @@ a mock GitHub API, so nothing is committed to the real repo:
 
 ## End-of-show reminder email
 
-Still dormant — see the commented blocks at the bottom of `wrangler.toml` and
+Reminders claim a show and end date in the repository before sending. A later run picks up missed days until closing. If delivery fails after the claim, verify delivery before manually retrying. The mail binding and scheduled trigger remain dormant. See the commented blocks at the bottom of `wrangler.toml` and
 issue #88 for the Email Routing steps.
